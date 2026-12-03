@@ -41,13 +41,15 @@ type backend struct {
 	internal.BaseComponent
 	root         *directory.Client
 	share        *share.Client
+	fileByID     func(string) (*file.Client, error)
 	quota        uint64 // bytes
 	shared       bool
 	mfsymlinks   bool
 	ids          *sidMap
 	propertiesMu sync.Mutex
+	namespaceMu  sync.RWMutex // serialize local renames with open-file registration
 	openMu       sync.Mutex
-	openIDs      map[string]map[string]int
+	openFiles    map[string]map[*openedFile]struct{}
 	leases       sync.Map // *lease.FileClient -> path, including failed releases to retry at unmount
 }
 
@@ -123,6 +125,9 @@ func (b *backend) Configure(_ bool) error {
 	}
 	b.root = client.NewRootDirectoryClient()
 	b.share = client
+	b.fileByID = func(id string) (*file.Client, error) {
+		return file.NewClientWithSharedKeyCredential(client.URL()+"?fileid="+id, cred, (*file.ClientOptions)(opts))
+	}
 	if b.ids != nil {
 		if _, err := b.GetAttr(internal.GetAttrOptions{}); err != nil {
 			return fmt.Errorf("azfiles: mapped permissions require a readable, representable share root ACL: %w", err)
@@ -147,7 +152,7 @@ func serviceError(err error) error {
 		cause = syscall.EEXIST
 	case "DirectoryNotEmpty":
 		cause = syscall.ENOTEMPTY
-	case "FileLockConflict":
+	case "FileLockConflict", "RequestByFileIdStateConflict":
 		cause = syscall.EAGAIN
 	case "SharingViolation", "DeletePending", "LeaseAlreadyPresent", "LeaseIdMissing", "LeaseIdMissingWithFileOperation":
 		cause = syscall.EBUSY

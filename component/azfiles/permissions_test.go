@@ -100,6 +100,7 @@ func (s *filesSuite) TestDirectoryPermissionRoundTrip() {
 		}, func(w http.ResponseWriter, r *http.Request) {
 			s.Equal("directory", r.URL.Query().Get("restype"))
 			w.Header().Set("x-ms-file-permission-key", "p")
+			w.Header().Set("x-ms-file-id", "72")
 		}, func(w http.ResponseWriter, r *http.Request) {
 			s.Equal("filepermission", r.URL.Query().Get("comp"))
 			s.Equal("p", r.Header.Get("x-ms-file-permission-key"))

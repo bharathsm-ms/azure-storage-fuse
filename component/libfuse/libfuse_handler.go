@@ -216,6 +216,9 @@ func (lf *Libfuse) destroyFuse() error {
 
 //export libfuse_init
 func libfuse_init(conn *C.fuse_conn_info_t, cfg *C.fuse_config_t) (res unsafe.Pointer) {
+	if fuseFS.fileREST {
+		cfg.use_ino = 1
+	}
 	log.Trace("Libfuse::libfuse_init : init (max_read: %v, max_write: %v, max_readahead: %v)", conn.max_read, conn.max_write, conn.max_readahead)
 
 	log.Info("Libfuse::NotifyMountToParent : Notifying parent for successful mount")
@@ -275,8 +278,8 @@ func libfuse_init(conn *C.fuse_conn_info_t, cfg *C.fuse_config_t) (res unsafe.Po
 
 	// Enable read-dir plus where attributes of each file are returned back
 	// in the list call itself and fuse does not need to fire getAttr after list
-	if fuseFS.mappedPermissions {
-		// Listing entries carry names and types, not authoritative per-file ACLs.
+	if fuseFS.fileREST {
+		// Don't let listing attributes override open-file identity checks or ACLs.
 		conn.want &^= C.FUSE_CAP_READDIRPLUS | C.FUSE_CAP_READDIRPLUS_AUTO
 	} else if (conn.capable & C.FUSE_CAP_READDIRPLUS) != 0 {
 		log.Info("Libfuse::libfuse_init : Enable Capability : FUSE_CAP_READDIRPLUS")
@@ -424,14 +427,14 @@ func libfuse_getattr(path *C.char, stbuf *C.stat_t, fi *C.fuse_file_info_t) C.in
 	}
 
 	// Get attributes
-	attr, err := fuseFS.NextComponent().GetAttr(internal.GetAttrOptions{Name: name})
+	attr, err := fileRESTGetAttr(name, fi)
 	if err != nil {
 		return -C.int(fuseFS.operationErrno(err, syscall.ENOENT, syscall.EACCES, syscall.EINVAL))
 	}
 
 	// Populate stat
 	fuseFS.fillStat(attr, stbuf)
-	if name == "" && !fuseFS.mappedPermissions {
+	if name == "" && attr.IsDir() && !fuseFS.mappedPermissions {
 		stbuf.st_mode = C.S_IFDIR | 0777 // Preserve the legacy mount-root mode.
 	}
 	return 0
@@ -564,7 +567,7 @@ func libfuse_readdir(_ *C.char, buf unsafe.Pointer, filler C.fuse_fill_dir_t, of
 			Count:  common.MaxDirListCount,
 		})
 		if err == nil && blockOffset == 0 {
-			children = append([]*internal.ObjAttr{{Flags: fuseFS.lsFlags, Name: "."}, {Flags: fuseFS.lsFlags, Name: ".."}}, children...)
+			children, err = fuseFS.prependDots(handle.Path, children)
 		}
 		return children, next, err
 	})
@@ -579,7 +582,7 @@ func libfuse_readdir(_ *C.char, buf unsafe.Pointer, filler C.fuse_fill_dir_t, of
 
 		// Each entry carries the offset of the entry after it, where the next readdir continues
 		name := C.CString(entry.Name)
-		full := C.fill_dir_entry(filler, buf, name, &stbuf, C.off_t(offset+uint64(i)+1), C.bool(!fuseFS.mappedPermissions))
+		full := C.fill_dir_entry(filler, buf, name, &stbuf, C.off_t(offset+uint64(i)+1), C.bool(!fuseFS.fileREST))
 		C.free(unsafe.Pointer(name))
 		if full != 0 {
 			break

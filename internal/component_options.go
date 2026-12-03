@@ -158,6 +158,7 @@ type ReadLinkOptions struct {
 
 type GetAttrOptions struct {
 	Name             string
+	Handle           *handlemap.Handle
 	RetrieveMetadata bool
 }
 

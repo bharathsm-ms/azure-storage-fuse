@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"sync"
 	"syscall"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
@@ -25,10 +26,12 @@ import (
 )
 
 type openedFile struct {
-	client *file.Client
-	lease  *lease.FileClient
-	id     string
-	flags  int
+	byID    func() (*file.Client, error)
+	client  *file.Client
+	lease   *lease.FileClient
+	id      string
+	binding string // current namespace URL as observed by this mount; protected by openMu
+	flags   int
 }
 
 func conditions(l *lease.FileClient) *file.LeaseAccessConditions {
@@ -89,6 +92,8 @@ func (s *openedFile) size(l *lease.FileClient) (int64, error) {
 }
 
 func (b *backend) open(name string, flags int, l *lease.FileClient) (h *handlemap.Handle, err error) {
+	b.namespaceMu.RLock()
+	defer b.namespaceMu.RUnlock()
 	s := &openedFile{client: b.file(name), flags: flags, lease: l}
 	defer func() {
 		if err != nil && s.lease != nil {
@@ -109,6 +114,12 @@ func (b *backend) open(name string, flags int, l *lease.FileClient) (h *handlema
 	if err != nil {
 		return nil, err
 	}
+	s.byID = sync.OnceValues(func() (*file.Client, error) {
+		if _, e := inode(s.id); e != nil {
+			return nil, e
+		}
+		return b.fileByID(s.id)
+	})
 	h = handlemap.NewHandle(name)
 	h.Size = size
 	h.SetValue(compName, s)

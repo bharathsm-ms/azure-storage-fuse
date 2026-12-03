@@ -60,6 +60,29 @@ def check(a, b):
         assert os.lseek(f.fileno(), 65536, os.SEEK_HOLE) == 65536
     print("PASS: sparse-aware copy preserved data and the hole", flush=True)
 
+    for who, renamer in [("local", a), ("remote", b)]:
+        old, moved = f"{who}-old", f"{who}-new"
+        (a / old).write_bytes(b"original")
+        with (a / old).open("rb") as f:
+            orig = os.fstat(f.fileno())
+            (renamer / old).rename(renamer / moved)
+            (renamer / old).write_bytes(b"replacement with distinct length")
+            os.truncate(renamer / moved, 11)
+            try:
+                cur = os.fstat(f.fileno())
+            except OSError as exc:
+                if who != "remote" or exc.errno != errno.ESTALE:
+                    raise
+                print("External rename: path-only FUSE getattr returned ESTALE", flush=True)
+            else:
+                assert (cur.st_ino, cur.st_size) == (orig.st_ino, 11), (who, orig, cur)
+            assert (a / moved).stat().st_ino == orig.st_ino
+            # Use the independent mount to observe both namespace objects.
+            listing = {e.name: e.inode() for e in os.scandir(b)}
+            assert listing[old] == (b / old).stat().st_ino != orig.st_ino
+            assert listing[moved] == orig.st_ino
+        print(f"PASS: {who} rename/recreate, fstat identity and readdir inode", flush=True)
+
 
 if __name__ == "__main__":
     a, b = map(Path, sys.argv[1:])
@@ -72,7 +95,7 @@ if __name__ == "__main__":
         assert b.is_dir()
         check(a, b)
     finally:
-        names = ["sparse", "copy-source", "copy-dest"]
+        names = ["sparse", "copy-source", "copy-dest", "local-old", "local-new", "remote-old", "remote-new"]
         for entry in names:
             (a / entry).unlink(missing_ok=True)
         a.rmdir()

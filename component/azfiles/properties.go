@@ -27,29 +27,61 @@ type changePermissions func(*internal.Ownership, fs.FileMode) (*internal.Ownersh
 func (b *backend) trackOpen(s *openedFile, delta int) {
 	b.openMu.Lock()
 	defer b.openMu.Unlock()
-	if b.openIDs == nil {
-		b.openIDs = make(map[string]map[string]int)
-	}
-	key := s.client.URL()
-	ids := b.openIDs[key]
-	if ids == nil {
-		ids = make(map[string]int)
-		b.openIDs[key] = ids
-	}
-	ids[s.id] += delta
-	if ids[s.id] == 0 {
-		delete(ids, s.id)
-		if len(ids) == 0 {
-			delete(b.openIDs, key)
+	if delta > 0 {
+		if b.openFiles == nil {
+			b.openFiles = make(map[string]map[*openedFile]struct{})
+		}
+		s.binding = s.client.URL()
+		if b.openFiles[s.binding] == nil {
+			b.openFiles[s.binding] = make(map[*openedFile]struct{})
+		}
+		b.openFiles[s.binding][s] = struct{}{}
+	} else {
+		delete(b.openFiles[s.binding], s)
+		if len(b.openFiles[s.binding]) == 0 {
+			delete(b.openFiles, s.binding)
 		}
 	}
 }
 
-func (b *backend) ambiguousPath(key, id string) bool {
+func (b *backend) checkBinding(key, id string) (*openedFile, error) {
 	b.openMu.Lock()
 	defer b.openMu.Unlock()
-	ids := b.openIDs[key]
-	return len(ids) > 1 || (len(ids) == 1 && ids[id] == 0)
+	var match *openedFile
+	for s := range b.openFiles[key] {
+		if s.id != id {
+			return nil, syscall.ESTALE
+		}
+		match = s
+	}
+	return match, nil
+}
+
+func (b *backend) ambiguousPath(key, id string) bool {
+	_, err := b.checkBinding(key, id)
+	return err != nil
+}
+
+func (b *backend) moveBindings(src, dst string, directory bool) {
+	if src == dst {
+		return
+	}
+	b.openMu.Lock()
+	defer b.openMu.Unlock()
+	for name, files := range b.openFiles {
+		if name != src && (!directory || !strings.HasPrefix(name, src+"/")) {
+			continue
+		}
+		to := dst + name[len(src):]
+		if b.openFiles[to] == nil {
+			b.openFiles[to] = make(map[*openedFile]struct{})
+		}
+		for s := range files {
+			s.binding = to
+			b.openFiles[to][s] = struct{}{}
+		}
+		delete(b.openFiles, name)
+	}
 }
 
 func (b *backend) permissionUpdate(key *string, dir bool, change changePermissions) (*file.Permissions, error) {

@@ -96,6 +96,7 @@ extern off_t filerest_lseek(char *path, off_t off, int whence, fuse_file_info_t 
 #ifdef __FUSE2__
 extern void *libfuse2_init(fuse_conn_info_t *conn);
 extern int libfuse2_getattr(char *path, stat_t *stbuf);
+extern int libfuse2_fgetattr(char *path, stat_t *stbuf, fuse_file_info_t *fi);
 extern int libfuse2_readdir(char *path, void *buf, fuse_fill_dir_t filler, off_t, fuse_file_info_t *);
 extern int libfuse2_truncate(char *path, off_t off);
 extern int libfuse2_ftruncate(char *path, off_t off, fuse_file_info_t *fi);

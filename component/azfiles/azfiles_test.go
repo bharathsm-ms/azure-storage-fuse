@@ -48,7 +48,9 @@ func (s *filesSuite) server(steps ...request) *backend {
 	opts.Retry.MaxRetries = -1
 	client, err := share.NewClientWithNoCredential(server.URL+"/account/share", opts)
 	s.Require().NoError(err)
-	return &backend{root: client.NewRootDirectoryClient(), share: client}
+	return &backend{root: client.NewRootDirectoryClient(), share: client, fileByID: func(id string) (*file.Client, error) {
+		return file.NewClientWithNoCredential(client.URL()+"?fileid="+id, (*file.ClientOptions)(opts))
+	}}
 }
 
 func (s *filesSuite) properties(id string, size int, leaseID *string) request {
@@ -147,8 +149,8 @@ func (s *filesSuite) TestReadDirPaginates() {
 			_, _ = fmt.Fprintf(w, "<EnumerationResults><Entries>%s</Entries><NextMarker>%s</NextMarker></EnumerationResults>", entries, next)
 		}
 	}
-	b := s.server(page("", "page+2", "<Directory><Name>dir #1</Name></Directory>"),
-		page("page+2", "", "<File><Name>100%</Name><Properties><Content-Length>7</Content-Length></Properties></File>"))
+	b := s.server(page("", "page+2", "<Directory><Name>dir #1</Name><FileId>3</FileId></Directory>"),
+		page("page+2", "", "<File><Name>100%</Name><FileId>4</FileId><Properties><Content-Length>7</Content-Length></Properties></File>"))
 	entries, err := b.ReadDir(internal.ReadDirOptions{Name: "nested"})
 	s.Require().NoError(err)
 	s.Require().Len(entries, 2)

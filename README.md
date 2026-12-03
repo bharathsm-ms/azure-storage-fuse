@@ -31,6 +31,8 @@ Use the pipeline `components: [libfuse, azfiles]`. File and directory creation, 
 
 **Sparse files.** Use `fallocate --punch-hole --keep-size` to zero a byte range without changing the file size. FileREST frees complete 512-byte sectors; partially covered sectors can remain allocated. An operation past EOF does not extend the file. FUSE3 builds with recent libfuse headers (3.10 or later recommended) support `SEEK_DATA`/`SEEK_HOLE` for sparse-aware copies; FUSE2 has no seek callback. Other allocation modes, including guaranteed preallocation, are not implemented.
 
+**File identity.** `stat` and `readdir` expose the Azure file ID as the inode number. When FUSE supplies a regular-file handle, `fstat` uses [Get File Properties by File ID](https://learn.microsoft.com/en-us/rest/api/storageservices/get-file-properties-by-file-id) rather than looking up its old name (SMB, service version 2026-04-06 or later). Linux can also send `fstat` as a path-only request. FileFuse tracks renames made through the same mount; if another client reuses a name while its old file is still open, ambiguous path-only attribute requests return `ESTALE` until the old handle closes. This does not make content I/O or unlink-while-open POSIX-compatible.
+
 | `azfiles.write-mode` | Concurrent writes |
 |---|---|
 | `exclusive` (default) | Each writable open holds a whole-file Azure Files lease until the last close. A competing writer gets `EBUSY`; readers can still read. Append and truncate use the writer's lease. |

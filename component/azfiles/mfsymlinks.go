@@ -89,6 +89,10 @@ func (b *backend) loadMF(name string) (*internal.ObjAttr, *string, string, error
 		return nil, nil, "", errors.New("FileREST download missing file length")
 	}
 	a := attr(name, false, *p.ContentLength, p.FileLastWriteTime, p.FileCreationTime, p.FileChangeTime)
+	a.Inode, err = inode(val(p.ID))
+	if err != nil {
+		return nil, nil, "", err
+	}
 	var target string
 	if a.Size == mfSize {
 		var buf [mfSize]byte

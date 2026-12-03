@@ -13,6 +13,30 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func (s *filesSuite) TestDescriptorAttrUsesOnlyOriginalID() {
+	const id = "11529215046068469777"
+	byID := func(replyID string) request {
+		return func(w http.ResponseWriter, r *http.Request) {
+			s.Equal("/account/share", r.URL.Path)
+			s.Equal("fileid="+id, r.URL.RawQuery)
+			s.properties(replyID, 53, nil)(w, r)
+		}
+	}
+	b := s.server(s.properties(id, 17, nil), byID(id), byID("57"), s.properties("57", 61, nil))
+	h, err := b.OpenFile(internal.OpenFileOptions{Name: "old"})
+	s.Require().NoError(err)
+	o := internal.GetAttrOptions{Name: "old", Handle: h}
+	a, err := b.GetAttr(o)
+	s.Require().NoError(err)
+	s.Equal(uint64(11529215046068469777), a.Inode)
+	s.EqualValues(53, a.Size)
+	_, err = b.GetAttr(o)
+	s.ErrorIs(err, syscall.ESTALE)
+	_, err = b.GetAttr(internal.GetAttrOptions{Name: "old"})
+	s.ErrorIs(err, syscall.ESTALE)
+	s.NoError(b.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+}
+
 func (s *filesSuite) TestPunchClampsAtEOFUnderLease() {
 	var id string
 	b := s.server(s.properties("83", 3001, nil), s.acquire(&id), s.properties("83", 3001, &id),

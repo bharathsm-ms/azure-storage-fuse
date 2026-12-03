@@ -8,6 +8,8 @@ import "C"
 
 import (
 	"io/fs"
+	"path"
+	"strings"
 	"syscall"
 	"time"
 	"unsafe"
@@ -17,6 +19,29 @@ import (
 	"github.com/Azure/azure-storage-fuse/v2/internal/handlemap"
 	"golang.org/x/sys/unix"
 )
+
+func (lf *Libfuse) prependDots(dir string, entries []*internal.ObjAttr) ([]*internal.ObjAttr, error) {
+	dots := []*internal.ObjAttr{{Flags: lf.lsFlags, Name: "."}, {Flags: lf.lsFlags, Name: ".."}}
+	if lf.fileREST {
+		dir = strings.TrimSuffix(dir, "/")
+		parent := path.Dir(dir)
+		if parent == "." {
+			parent = ""
+		}
+		for i, name := range []string{dir, parent} {
+			if i == 1 && dir == parent {
+				dots[i].Inode = dots[0].Inode
+				break
+			}
+			a, err := lf.NextComponent().GetAttr(internal.GetAttrOptions{Name: name})
+			if err != nil {
+				return nil, err
+			}
+			dots[i].Inode = a.Inode
+		}
+	}
+	return append(dots, entries...), nil
+}
 
 //export filerest_lseek
 func filerest_lseek(_ *C.char, off C.off_t, whence C.int, fi *C.fuse_file_info_t) C.off_t {
@@ -63,6 +88,7 @@ func creationIdentity(mode C.mode_t) (fs.FileMode, *internal.Ownership) {
 }
 
 func setStatOwnershipAndTimes(attr *internal.ObjAttr, st *C.stat_t) {
+	st.st_ino = C.ino_t(attr.Inode)
 	if attr.Owner != nil {
 		st.st_uid, st.st_gid = C.uid_t(attr.Owner.UID), C.gid_t(attr.Owner.GID)
 	}
@@ -84,6 +110,20 @@ func metadataHandle(fi *C.fuse_file_info_t) (*handlemap.Handle, error) {
 		return nil, syscall.EBADF
 	}
 	return h, nil
+}
+
+func fileRESTGetAttr(name string, fi *C.fuse_file_info_t) (*internal.ObjAttr, error) {
+	opts := internal.GetAttrOptions{Name: name}
+	if fuseFS.fileREST && fi != nil {
+		if _, _, dir := loadDirHandle(fi); !dir {
+			_, h, ok := loadFileHandle(fi)
+			if !ok {
+				return nil, syscall.EBADF
+			}
+			opts.Handle = h
+		}
+	}
+	return fuseFS.NextComponent().GetAttr(opts)
 }
 
 func fileRESTChown(name string, uid, gid uint32, fi *C.fuse_file_info_t) C.int {

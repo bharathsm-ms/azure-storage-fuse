@@ -48,6 +48,7 @@ type ObjAttr struct {
 	Ctime    time.Time          // change time
 	Crtime   time.Time          // creation time
 	Size     int64              // size of the file/directory
+	Inode    uint64             // stable within the mount when supplied
 	Mode     os.FileMode        // permissions in 0xxx format
 	Owner    *Ownership         // nil when ownership is synthesized by the mount
 	Flags    common.BitMap64    // flags

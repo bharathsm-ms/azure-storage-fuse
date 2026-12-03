@@ -174,6 +174,9 @@ func populateFuseArgs(opts *C.fuse_options_t, args *C.fuse_args_t) C.int {
 	if opts.readonly {
 		options += ",ro"
 	}
+	if fuseFS.fileREST {
+		options += ",use_ino"
+	}
 	if fuseFS.mappedPermissions {
 		options += ",default_permissions"
 	}
@@ -331,6 +334,11 @@ func (lf *Libfuse) fillStat(attr *internal.ObjAttr, stbuf *C.stat_t) {
 //
 //export libfuse2_getattr
 func libfuse2_getattr(path *C.char, stbuf *C.stat_t) C.int {
+	return libfuse2_fgetattr(path, stbuf, nil)
+}
+
+//export libfuse2_fgetattr
+func libfuse2_fgetattr(path *C.char, stbuf *C.stat_t, fi *C.fuse_file_info_t) C.int {
 	name := trimFusePath(path)
 	//log.Trace("Libfuse::libfuse2_getattr : %s", name)
 
@@ -350,14 +358,14 @@ func libfuse2_getattr(path *C.char, stbuf *C.stat_t) C.int {
 	}
 
 	// Get attributes
-	attr, err := fuseFS.NextComponent().GetAttr(internal.GetAttrOptions{Name: name})
+	attr, err := fileRESTGetAttr(name, fi)
 	if err != nil {
 		return -C.int(fuseFS.operationErrno(err, syscall.ENOENT, syscall.EACCES, syscall.EINVAL))
 	}
 
 	// Populate stat
 	fuseFS.fillStat(attr, stbuf)
-	if name == "" && !fuseFS.mappedPermissions {
+	if name == "" && attr.IsDir() && !fuseFS.mappedPermissions {
 		stbuf.st_mode = C.S_IFDIR | 0777
 	}
 	return 0
@@ -495,7 +503,7 @@ func libfuse2_readdir(_ *C.char, buf unsafe.Pointer, filler C.fuse_fill_dir_t, o
 		})
 		// The listing starts with "." and ".."
 		if err == nil && blockOffset == 0 {
-			children = append([]*internal.ObjAttr{{Flags: fuseFS.lsFlags, Name: "."}, {Flags: fuseFS.lsFlags, Name: ".."}}, children...)
+			children, err = fuseFS.prependDots(handle.Path, children)
 		}
 		return children, next, err
 	})

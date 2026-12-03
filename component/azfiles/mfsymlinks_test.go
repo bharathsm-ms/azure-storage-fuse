@@ -66,17 +66,18 @@ func (s *filesSuite) TestMFDiscovery() {
 			s.Equal(http.MethodGet, r.Method)
 			s.Equal("/account/share/link", r.URL.Path)
 			w.Header().Set("Content-Length", "1067")
+			w.Header().Set("x-ms-file-id", "77")
 			_, _ = io.WriteString(w, data)
 		}
 	}
-	head := s.properties("id", 1067, nil)
+	head := s.properties("77", 1067, nil)
 	b := s.server(head, head, get(mfFixture()), get(mfFixture()), head, get(strings.Repeat("x", 1067)),
 		head, func(w http.ResponseWriter, _ *http.Request) {
 			serviceFailure(w, http.StatusForbidden, "AuthorizationFailure")
 		},
 		head, get("XSym\n"), func(w http.ResponseWriter, _ *http.Request) {
 			w.Header().Set("Content-Type", "application/xml")
-			_, _ = io.WriteString(w, `<EnumerationResults><Entries><File><Name>link</Name><Properties><Content-Length>1067</Content-Length></Properties></File><File><Name>data</Name><Properties><Content-Length>7</Content-Length></Properties></File></Entries></EnumerationResults>`)
+			_, _ = io.WriteString(w, `<EnumerationResults><Entries><File><Name>link</Name><FileId>77</FileId><Properties><Content-Length>1067</Content-Length></Properties></File><File><Name>data</Name><FileId>78</FileId><Properties><Content-Length>7</Content-Length></Properties></File></Entries></EnumerationResults>`)
 		}, get(mfFixture()))
 	lookup := internal.GetAttrOptions{Name: "link"}
 	a, err := b.GetAttr(lookup)
