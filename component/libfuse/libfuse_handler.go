@@ -537,15 +537,23 @@ func libfuse_readdir(_ *C.char, buf unsafe.Pointer, filler C.fuse_fill_dir_t, of
 		return -C.EBADF
 	}
 
-	// TODO: fuse2 lists "." and ".." as well, investigate why that does not work with fuse3
 	offset := uint64(off)
 	entries, err := cache.entriesFrom(offset, func(token string, blockOffset uint64) ([]*internal.ObjAttr, string, error) {
-		return fuseFS.NextComponent().StreamDir(internal.StreamDirOptions{
+		// Kernel cookies count the dot entries; storage offsets count only backend children.
+		storageOffset := blockOffset
+		if blockOffset != 0 {
+			storageOffset -= C.FUSE_DOT_ENTRY_COUNT
+		}
+		children, next, err := fuseFS.NextComponent().StreamDir(internal.StreamDirOptions{
 			Name:   handle.Path,
-			Offset: blockOffset,
+			Offset: storageOffset,
 			Token:  token,
 			Count:  common.MaxDirListCount,
 		})
+		if err == nil && blockOffset == 0 {
+			children = append([]*internal.ObjAttr{{Flags: fuseFS.lsFlags, Name: "."}, {Flags: fuseFS.lsFlags, Name: ".."}}, children...)
+		}
+		return children, next, err
 	})
 	if err != nil {
 		log.Err("Libfuse::libfuse_readdir : Path %s, handle: %d, offset %d. Error in retrieval %s", handle.Path, handle.ID, offset, err.Error())

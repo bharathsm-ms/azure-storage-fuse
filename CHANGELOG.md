@@ -8,6 +8,7 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 - Rebuild custom `.so` components against the matching source, Go toolchain and build settings: the create and rename options now carry additional flags.
 
 **Bug Fixes**
+- FUSE3 directory listings now return `.` and `..` before the first child, including when a directory is empty or the listing is rewound.
 
 **Other Changes**
 

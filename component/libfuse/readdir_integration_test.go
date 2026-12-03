@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"syscall"
@@ -84,6 +85,13 @@ func TestReaddirIntegration(t *testing.T) {
 	h := newIntegrationHarness(t, backend, "libfuse:\n  kernel-list-cache-expiration-sec: 0\n")
 	h.start(t)
 	defer h.stop(t)
+
+	t.Run("dot entries across pages", func(t *testing.T) {
+		// os.ReadDir skips "." and ".."; ls -aU exposes the underlying directory order.
+		out, err := exec.Command("ls", "-1aU", "--", h.MountDir).Output()
+		require.NoError(t, err)
+		assert.Equal(t, append([]string{".", ".."}, backend.files()...), strings.Fields(string(out)))
+	})
 
 	t.Run("complete listing", func(t *testing.T) {
 		entries, err := os.ReadDir(h.MountDir)

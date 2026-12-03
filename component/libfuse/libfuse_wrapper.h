@@ -175,11 +175,14 @@ static int get_root_properties(stat_t *stbuf)
     return 0;
 }
 
+#define FUSE_DOT_ENTRY_COUNT 2
+
 static int fill_dir_entry(fuse_fill_dir_t filler, void *buf, char *name, stat_t *stbuf, off_t off)
 {
     return filler(buf, name, stbuf, off
     #ifndef __FUSE2__
-        ,(fuse_fill_dir_flags_t) fill_dir_plus
+        /* The first two cookies represent "." and "..": only their directory type is known. */
+        ,(fuse_fill_dir_flags_t)(off > FUSE_DOT_ENTRY_COUNT ? fill_dir_plus : 0)
     #endif
     );
 }
