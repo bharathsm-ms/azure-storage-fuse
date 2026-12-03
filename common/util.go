@@ -547,6 +547,9 @@ func ComponentInPipeline(pipeline []string, component string) bool {
 }
 
 func ValidatePipeline(pipeline []string) error {
+	if ComponentInPipeline(pipeline, "azfiles") && !slices.Equal(pipeline, []string{"libfuse", "azfiles"}) {
+		return fmt.Errorf("azfiles requires exactly [libfuse, azfiles]; blob caches cannot be used with FileREST")
+	}
 	// file-cache, block-cache and xload are mutually exclusive
 	if ComponentInPipeline(pipeline, "file_cache") &&
 		ComponentInPipeline(pipeline, "block_cache") {

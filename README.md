@@ -16,6 +16,30 @@ You can install BlobFuse from Microsoft repositories for Linux by using simple c
 ## Mount BlobFuse
 You can mount a container by using the `mount` command. You can either include your desired configuration settings as command line parameters or provide a configuration file that contains your settings. Refer the [page](https://learn.microsoft.com/azure/storage/blobs/blobfuse2-install) for details.
 
+### Mount an Azure Files share (experimental)
+
+The optional `azfiles` backend mounts an **SMB-enabled Azure Files share over HTTPS**. It does not negotiate SMB or require port 445. Generate a config with `blobfuse2 gen-config --azfiles --o files.yaml`, set `azfiles.account-name` and `azfiles.share`, and supply `AZURE_STORAGE_KEY` through your environment or secret manager. Only Shared Key authentication and the Azure public cloud endpoint are supported. Do not put an account key in the command line or check it into source control.
+
+```sh
+mkdir -p "$HOME/azurefiles"
+blobfuse2 mount "$HOME/azurefiles" --config-file=files.yaml
+# When finished:
+blobfuse2 unmount "$HOME/azurefiles"
+```
+
+Use the pipeline `components: [libfuse, azfiles]`. File and directory creation, listing, rename, delete, truncate, and range I/O go directly to the share. Blob caches, FUSE writeback and kernel data/metadata caching are disabled for this backend.
+
+| `azfiles.write-mode` | Concurrent writes |
+|---|---|
+| `exclusive` (default) | Each writable open holds a whole-file Azure Files lease until the last close. A competing writer gets `EBUSY`; readers can still read. Append and truncate use the writer's lease. |
+| `shared-range` | Multiple clients can update disjoint ranges of an existing, pre-sized file. Overlapping unlocked writes are not ordered. `O_APPEND` is rejected; growth and truncate need a temporary exclusive lease. Coordinate file size and namespace changes outside the mount. |
+
+This is **not a drop-in replacement for CIFS**. FileREST honors conflicting SMB byte-range locks but cannot take them: `fcntl` locks and `flock` are not distributed locks on this mount. Use native SMB when applications require those locks, durable opens across rename/unlink, SMB ACLs, POSIX ownership/mode changes or links. FileREST addresses files by path; do not rename, unlink or replace open files or their parents. Extending a file and writing its data are separate requests; a failed write can leave a zero-filled extension or a committed prefix. Write completion acknowledges the REST request, not a transaction across writes.
+
+Leases do not expire. After a crash or network failure, confirm the writer is stopped before an administrator **breaks the lease on that specific file** using Azure Files. BlobFuse never breaks another writer's lease. An interrupted create can also leave a `.filefuse-*` staging directory; inspect it before removing it.
+
+To repeat the [multi-writer check](test/scripts/test_azfiles_writers.py), mount the same test share at three distinct paths (one `exclusive`, two `shared-range`) and run `python3 test/scripts/test_azfiles_writers.py /mnt/exclusive /mnt/shared-a /mnt/shared-b`. It creates a unique test directory and removes it afterward.
+
 ## Run BlobFuse in a container
 Container images with BlobFuse are published for x86_64 and arm64 to the GitHub Container Registry and Azure Container Registry. Refer to the [instructions](docker/README.md) to pull, run, or build an image.
 

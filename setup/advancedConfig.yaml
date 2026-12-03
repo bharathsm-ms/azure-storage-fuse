@@ -139,7 +139,14 @@ distributed_cache:
 loopbackfs:
   path: <path to local directory>
 
-# Azure storage configuration
+# Azure Files over HTTPS (alternative to azstorage; components must be [libfuse, azfiles]).
+# Supply the key through AZURE_STORAGE_KEY; never store the key here.
+azfiles:
+  account-name: <public Azure storage account name>
+  share: <existing SMB-enabled file share name>
+  write-mode: exclusive|shared-range <exclusive leases the file until final close (default); shared-range permits concurrent writes to pre-sized disjoint ranges without append>
+
+# Azure Blob storage configuration
 azstorage:
 # Required
   type: block|adls <type of storage account to be connected. Default - block>

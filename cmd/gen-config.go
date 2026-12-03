@@ -16,6 +16,7 @@ import (
 )
 
 type genConfigParams struct {
+	fileREST                          bool
 	blockCache                        bool   `config:"block-cache" yaml:"block-cache,omitempty"`
 	distributedCacheDiscoveryEndpoint string `config:"distributed-cache-discovery-endpoint" yaml:"distributed-cache-discovery-endpoint,omitempty"`
 	distributedCacheDNSServer         string `config:"distributed-cache-dns-server" yaml:"distributed-cache-dns-server,omitempty"`
@@ -44,7 +45,11 @@ var generatedConfig = &cobra.Command{
 		// distributed-cache is mutually exclusive with the L1-only modes and
 		// requires read-only to be set explicitly. It does not require a tmp-path.
 		// It is enabled by providing --distributed-cache-discovery-endpoint.
-		if optsGenCfg.distributedCacheDiscoveryEndpoint != "" {
+		if optsGenCfg.fileREST {
+			if optsGenCfg.blockCache || optsGenCfg.tmpPath != "" || optsGenCfg.distributedCacheDiscoveryEndpoint != "" {
+				return fmt.Errorf("--azfiles cannot be combined with blob caching")
+			}
+		} else if optsGenCfg.distributedCacheDiscoveryEndpoint != "" {
 			if optsGenCfg.blockCache {
 				return fmt.Errorf("--distributed-cache cannot be combined with --block-cache")
 			}
@@ -69,7 +74,7 @@ var generatedConfig = &cobra.Command{
 			config.Set("read-only", "true")
 		}
 
-		if optsGenCfg.directIO {
+		if optsGenCfg.directIO || optsGenCfg.fileREST {
 			config.Set("direct-io", "true")
 		}
 
@@ -80,7 +85,9 @@ var generatedConfig = &cobra.Command{
 		// time by injecting block_cache immediately before it; the generated config
 		// should not list block_cache in the components section for this mode.
 		pipeline := []string{"libfuse"}
-		if optsGenCfg.distributedCacheDiscoveryEndpoint != "" {
+		if optsGenCfg.fileREST {
+			pipeline = append(pipeline, "azfiles")
+		} else if optsGenCfg.distributedCacheDiscoveryEndpoint != "" {
 			pipeline = append(pipeline, "distributed_cache")
 		} else if optsGenCfg.blockCache {
 			pipeline = append(pipeline, "block_cache")
@@ -88,10 +95,12 @@ var generatedConfig = &cobra.Command{
 			pipeline = append(pipeline, "file_cache")
 		}
 
-		if !optsGenCfg.directIO {
+		if !optsGenCfg.directIO && !optsGenCfg.fileREST {
 			pipeline = append(pipeline, "attr_cache")
 		}
-		pipeline = append(pipeline, "azstorage")
+		if !optsGenCfg.fileREST {
+			pipeline = append(pipeline, "azstorage")
+		}
 
 		var sb strings.Builder
 
@@ -120,8 +129,10 @@ var generatedConfig = &cobra.Command{
 			sb.WriteString(c.GenConfig())
 		}
 
-		sb.WriteString("\n#Required\n#azstorage:\n  #  type: block|adls \n  #  account-name: <name of the storage account>\n  #  container: <name of the storage container to be mounted>\n  #  endpoint: <example - https://account-name.blob.core.windows.net>\n  ")
-		sb.WriteString("#  mode: key|sas|spn|msi|azcli \n  #  account-key: <storage account key>\n  # OR\n  #  sas: <storage account sas>\n  # OR\n  #  appid: <storage account app id / client id for MSI>\n  # OR\n  #  tenantid: <storage account tenant id for SPN")
+		if !optsGenCfg.fileREST {
+			sb.WriteString("\n#Required\n#azstorage:\n  #  type: block|adls \n  #  account-name: <name of the storage account>\n  #  container: <name of the storage container to be mounted>\n  #  endpoint: <example - https://account-name.blob.core.windows.net>\n  ")
+			sb.WriteString("#  mode: key|sas|spn|msi|azcli \n  #  account-key: <storage account key>\n  # OR\n  #  sas: <storage account sas>\n  # OR\n  #  appid: <storage account app id / client id for MSI>\n  # OR\n  #  tenantid: <storage account tenant id for SPN")
+		}
 
 		filePath := ""
 		if optsGenCfg.outputFile == "" {
@@ -152,6 +163,7 @@ var generatedConfig = &cobra.Command{
 
 func init() {
 	rootCmd.AddCommand(generatedConfig)
+	generatedConfig.Flags().BoolVar(&optsGenCfg.fileREST, "azfiles", false, "Generate a direct-I/O Azure Files (FileREST) configuration")
 
 	generatedConfig.Flags().BoolVar(&optsGenCfg.blockCache, "block-cache", false, "Generate config file for streaming with block-cache mode")
 	generatedConfig.Flags().StringVar(&optsGenCfg.distributedCacheDiscoveryEndpoint, "distributed-cache-discovery-endpoint", "", "Discovery endpoint for distributed-cache (L2) mode; setting this enables distributed-cache and requires --ro")

@@ -328,6 +328,10 @@ var mountCmd = &cobra.Command{
 			log.Err("mount: invalid pipeline components [%s]", err.Error())
 			return fmt.Errorf("invalid pipeline components [%s]", err.Error())
 		}
+		if common.ComponentInPipeline(options.Components, "azfiles") &&
+			(options.Streaming || options.BlockCache || options.Preload || options.DistributedCache.isConfigured()) {
+			return errors.New("azfiles cannot be combined with blob caching or preload")
+		}
 
 		// either passed in CLI or in config file
 		if options.BlockCache || common.ComponentInPipeline(options.Components, "block_cache") {

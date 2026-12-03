@@ -96,6 +96,7 @@ extern void *libfuse2_init(fuse_conn_info_t *conn);
 extern int libfuse2_getattr(char *path, stat_t *stbuf);
 extern int libfuse2_readdir(char *path, void *buf, fuse_fill_dir_t filler, off_t, fuse_file_info_t *);
 extern int libfuse2_truncate(char *path, off_t off);
+extern int libfuse2_ftruncate(char *path, off_t off, fuse_file_info_t *fi);
 extern int libfuse2_rename(char *src, char *dst);
 extern int libfuse2_chmod(char *path, mode_t mode);
 extern int libfuse2_chown(char *path, uid_t uid, gid_t gid);

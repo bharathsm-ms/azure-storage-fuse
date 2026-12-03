@@ -1,0 +1,376 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+package azfiles
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"errors"
+	"fmt"
+	"io"
+	"path"
+	"syscall"
+
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/streaming"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/file"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/fileerror"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/lease"
+	"github.com/Azure/azure-storage-fuse/v2/internal"
+	"github.com/Azure/azure-storage-fuse/v2/internal/handlemap"
+)
+
+type openedFile struct {
+	client *file.Client
+	lease  *lease.FileClient
+	id     string
+	flags  int
+}
+
+func conditions(l *lease.FileClient) *file.LeaseAccessConditions {
+	if l == nil {
+		return nil
+	}
+	return &file.LeaseAccessConditions{LeaseID: l.LeaseID()}
+}
+
+func ambiguous(err error) bool {
+	var r *azcore.ResponseError
+	return !errors.As(err, &r) || r.StatusCode >= 500 || r.StatusCode == 408
+}
+
+func (b *backend) acquire(f *file.Client) (*lease.FileClient, error) {
+	l, err := lease.NewFileClient(f, nil)
+	if err != nil {
+		return nil, err
+	}
+	_, err = l.Acquire(context.Background(), nil)
+	if err != nil {
+		if ambiguous(err) {
+			// A lost response doesn't tell us whether the proposed ID owns the lease.
+			b.leases.Store(l, f.URL())
+			return nil, errors.Join(serviceError(err), b.release(l))
+		}
+		return nil, serviceError(err)
+	}
+	b.leases.Store(l, f.URL())
+	return l, nil
+}
+
+func (b *backend) release(l *lease.FileClient) error {
+	if l == nil {
+		return nil
+	}
+	_, err := l.Release(context.Background(), nil)
+	if err == nil || fileerror.HasCode(err, fileerror.ResourceNotFound, "LeaseNotPresentWithLeaseOperation", "LeaseIdMismatchWithLeaseOperation", "LeaseIdMismatch") {
+		b.leases.Delete(l)
+	}
+	return serviceError(err)
+}
+
+func (s *openedFile) size(l *lease.FileClient) (int64, error) {
+	p, err := s.client.GetProperties(context.Background(), &file.GetPropertiesOptions{LeaseAccessConditions: conditions(l)})
+	if err != nil {
+		return 0, serviceError(err)
+	}
+	if p.ID == nil || *p.ID == "" || p.ContentLength == nil {
+		return 0, errors.New("FileREST properties missing file ID or length")
+	}
+	if s.id == "" {
+		s.id = *p.ID
+	} else if s.id != *p.ID {
+		return 0, syscall.ESTALE
+	}
+	return *p.ContentLength, nil
+}
+
+func (b *backend) open(name string, flags int, l *lease.FileClient) (h *handlemap.Handle, err error) {
+	s := &openedFile{client: b.file(name), flags: flags, lease: l}
+	defer func() {
+		if err != nil && s.lease != nil {
+			err = errors.Join(err, b.release(s.lease))
+		}
+	}()
+	writable := flags&syscall.O_ACCMODE != syscall.O_RDONLY
+	if b.shared && flags&syscall.O_APPEND != 0 {
+		return nil, syscall.EOPNOTSUPP
+	}
+	if writable && !b.shared && s.lease == nil {
+		s.lease, err = b.acquire(s.client)
+		if err != nil {
+			return nil, err
+		}
+	}
+	size, err := s.size(s.lease)
+	if err != nil {
+		return nil, err
+	}
+	h = handlemap.NewHandle(name)
+	h.Size = size
+	h.SetValue(compName, s)
+	if flags&syscall.O_TRUNC != 0 {
+		if err = b.TruncateFile(internal.TruncateFileOptions{Handle: h, Name: name, NewSize: 0}); err != nil {
+			return nil, err
+		}
+	}
+	if (b.shared || !writable) && s.lease != nil {
+		err = b.release(s.lease)
+		s.lease = nil
+		if err != nil {
+			return nil, err
+		}
+	}
+	return h, nil
+}
+
+func (b *backend) OpenFile(o internal.OpenFileOptions) (*handlemap.Handle, error) {
+	if !validName(o.Name) {
+		return nil, syscall.EINVAL
+	}
+	return b.open(o.Name, o.Flags, nil)
+}
+
+func (b *backend) CreateFile(o internal.CreateFileOptions) (h *handlemap.Handle, err error) {
+	if !validName(o.Name) {
+		return nil, syscall.EINVAL
+	}
+	if b.shared && o.Flags&syscall.O_APPEND != 0 {
+		return nil, syscall.EOPNOTSUPP
+	}
+	ctx := context.Background()
+	// Create File replaces existing data. Reserve a fresh directory, then publish
+	// its leased file with a single server-side, no-replace rename.
+	tmp := b.dir(path.Join(path.Dir(o.Name), ".filefuse-"+rand.Text()))
+	if _, err = tmp.Create(ctx, nil); err != nil {
+		return nil, serviceError(err)
+	}
+	defer func() {
+		_, cleanup := tmp.Delete(ctx, nil)
+		if cleanup != nil {
+			if h != nil {
+				err = errors.Join(err, b.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+				h = nil
+			}
+			err = errors.Join(err, fmt.Errorf("remove staging directory %s: %w", tmp.URL(), serviceError(cleanup)))
+		}
+	}()
+	f := tmp.NewFileClient("new")
+	if _, err = f.Create(ctx, 0, nil); err != nil {
+		return nil, serviceError(err)
+	}
+	l, err := b.acquire(f)
+	if err != nil {
+		return nil, err
+	}
+	dstLease, err := lease.NewFileClient(b.file(o.Name), &lease.FileClientOptions{LeaseID: l.LeaseID()})
+	if err == nil {
+		_, err = f.Rename(ctx, o.Name, &file.RenameOptions{SourceLeaseAccessConditions: &file.SourceLeaseAccessConditions{SourceLeaseID: l.LeaseID()}})
+	}
+	if err != nil {
+		if dstLease != nil && ambiguous(err) {
+			// Rename may already have published the file. Only release our
+			// own lease at the destination; never delete the destination.
+			b.leases.Store(dstLease, b.file(o.Name).URL())
+			err = errors.Join(serviceError(err), b.release(dstLease))
+		}
+		_, cleanup := f.Delete(ctx, &file.DeleteOptions{LeaseAccessConditions: conditions(l)})
+		if cleanup == nil || fileerror.HasCode(cleanup, fileerror.ResourceNotFound) {
+			b.leases.Delete(l)
+			return nil, serviceError(err)
+		}
+		return nil, errors.Join(serviceError(err), serviceError(cleanup))
+	}
+	b.leases.Store(dstLease, b.file(o.Name).URL())
+	b.leases.Delete(l)
+	return b.open(o.Name, o.Flags, dstLease)
+}
+
+func state(h *handlemap.Handle) (*openedFile, error) {
+	v, _ := h.GetValue(compName)
+	s, ok := v.(*openedFile)
+	if !ok {
+		return nil, syscall.EBADF
+	}
+	return s, nil
+}
+
+func (b *backend) ReleaseFile(o internal.ReleaseFileOptions) error {
+	h := o.Handle
+	if h == nil {
+		return syscall.EBADF
+	}
+	h.Lock()
+	defer h.Unlock()
+	s, err := state(h)
+	if err != nil {
+		return err
+	}
+	h.RemoveValue(compName)
+	return b.release(s.lease)
+}
+
+func (b *backend) Stop() error {
+	var err error
+	b.leases.Range(func(l, name any) bool {
+		if e := b.release(l.(*lease.FileClient)); e != nil {
+			err = errors.Join(err, fmt.Errorf("release lease on %s: %w", name, e))
+		}
+		return true
+	})
+	return err
+}
+
+func (b *backend) ReadInBuffer(o *internal.ReadInBufferOptions) (int, error) {
+	if o.Handle == nil {
+		return 0, syscall.EBADF
+	}
+	if o.Offset < 0 {
+		return 0, syscall.EINVAL
+	}
+	if len(o.Data) == 0 {
+		return 0, nil
+	}
+	o.Handle.RLock()
+	defer o.Handle.RUnlock()
+	s, err := state(o.Handle)
+	if err != nil {
+		return 0, err
+	}
+	if s.flags&syscall.O_ACCMODE == syscall.O_WRONLY {
+		return 0, syscall.EBADF
+	}
+	p, err := s.client.DownloadStream(context.Background(), &file.DownloadStreamOptions{Range: file.HTTPRange{Offset: o.Offset, Count: int64(len(o.Data))}, LeaseAccessConditions: conditions(s.lease)})
+	if fileerror.HasCode(err, fileerror.InvalidRange) {
+		// A replacement may be shorter than the original. Don't report a
+		// clean EOF from the replacement to an older open handle.
+		if _, e := s.size(s.lease); e != nil {
+			return 0, e
+		}
+		return 0, io.EOF
+	}
+	if err != nil {
+		return 0, serviceError(err)
+	}
+	defer p.Body.Close()
+	if p.ID == nil || *p.ID != s.id {
+		return 0, syscall.ESTALE
+	}
+	if p.ContentLength == nil || *p.ContentLength < 0 || *p.ContentLength > int64(len(o.Data)) {
+		return 0, errors.New("invalid FileREST range response length")
+	}
+	return io.ReadFull(p.Body, o.Data[:*p.ContentLength])
+}
+
+func (b *backend) withWriter(s *openedFile, fn func(*lease.FileClient) error) error {
+	if s.lease != nil {
+		return fn(s.lease)
+	}
+	l, err := b.acquire(s.client)
+	if err != nil {
+		return err
+	}
+	err = fn(l)
+	return errors.Join(err, b.release(l))
+}
+
+func resize(f *file.Client, size int64, l *lease.FileClient) error {
+	_, err := f.Resize(context.Background(), size, &file.ResizeOptions{LeaseAccessConditions: conditions(l)})
+	return serviceError(err)
+}
+
+func (b *backend) WriteFile(o *internal.WriteFileOptions) (int, error) {
+	h := o.Handle
+	if h == nil {
+		return 0, syscall.EBADF
+	}
+	h.Lock()
+	defer h.Unlock()
+	s, err := state(h)
+	if err != nil {
+		return 0, err
+	}
+	if s.flags&syscall.O_ACCMODE == syscall.O_RDONLY {
+		return 0, syscall.EBADF
+	}
+	if len(o.Data) == 0 {
+		return 0, nil
+	}
+	offset := o.Offset
+	size, err := s.size(s.lease)
+	if err != nil {
+		return 0, err
+	}
+	if s.flags&syscall.O_APPEND != 0 {
+		offset = size
+	}
+	if offset < 0 {
+		return 0, syscall.EINVAL
+	}
+	if offset > file.MaxFileSize-int64(len(o.Data)) {
+		return 0, syscall.EFBIG
+	}
+	end := offset + int64(len(o.Data))
+	n := 0
+	write := func(l *lease.FileClient) error {
+		for n < len(o.Data) {
+			chunk := o.Data[n : n+min(file.MaxUpdateRangeBytes, len(o.Data)-n)]
+			_, e := s.client.UploadRange(context.Background(), offset+int64(n), streaming.NopCloser(bytes.NewReader(chunk)), &file.UploadRangeOptions{LeaseAccessConditions: conditions(l)})
+			if e != nil {
+				return serviceError(e)
+			}
+			n += len(chunk)
+		}
+		return nil
+	}
+	if end <= size {
+		err = write(s.lease)
+		return n, err
+	}
+	err = b.withWriter(s, func(l *lease.FileClient) error {
+		// In shared-range mode, someone may have grown the file while we
+		// acquired the lease. Never shrink it back to a stale size.
+		current, e := s.size(l)
+		if e != nil {
+			return e
+		}
+		if end > current {
+			if e = resize(s.client, end, l); e != nil {
+				return e
+			}
+		}
+		return write(l)
+	})
+	return n, err
+}
+
+func (b *backend) TruncateFile(o internal.TruncateFileOptions) error {
+	if o.NewSize < 0 || o.NewSize > file.MaxFileSize {
+		return syscall.EINVAL
+	}
+	var s *openedFile
+	if h := o.Handle; h != nil {
+		h.Lock()
+		defer h.Unlock()
+		var err error
+		s, err = state(h)
+		if err != nil {
+			return err
+		}
+		if s.flags&syscall.O_ACCMODE == syscall.O_RDONLY {
+			return syscall.EBADF
+		}
+	} else {
+		if !validName(o.Name) {
+			return syscall.EINVAL
+		}
+		s = &openedFile{client: b.file(o.Name)}
+	}
+	return b.withWriter(s, func(l *lease.FileClient) error {
+		if _, err := s.size(l); err != nil {
+			return err
+		}
+		return resize(s.client, o.NewSize, l)
+	})
+}

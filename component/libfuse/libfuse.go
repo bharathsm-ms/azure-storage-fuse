@@ -44,6 +44,7 @@ type Libfuse struct {
 	nonEmptyMount           bool
 	lsFlags                 common.BitMap64
 	directIO                bool
+	fileREST                bool
 	umask                   uint32
 	disableKernelCache      bool
 	maxBackground           uint32 // libfuse max_background: max pending background requests
@@ -125,6 +126,14 @@ func (lf *Libfuse) Priority() internal.ComponentPriority {
 func (lf *Libfuse) Start(ctx context.Context) error {
 	log.Trace("Libfuse::Start : Starting component %s", lf.Name())
 
+	lf.fileREST = lf.NextComponent() != nil && lf.NextComponent().Name() == "azfiles"
+	if lf.fileREST {
+		if lf.extensionPath != "" {
+			return fmt.Errorf("azfiles cannot be combined with a libfuse extension")
+		}
+		lf.directIO, lf.disableWritebackCache = true, true
+		lf.attributeExpiration, lf.entryExpiration, lf.negativeTimeout, lf.kernelListCacheTtlInSec = 0, 0, 0, 0
+	}
 	// create stats collector for libfuse
 	libfuseStatsCollector = stats_manager.NewStatsCollector(lf.Name())
 

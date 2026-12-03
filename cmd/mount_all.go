@@ -77,6 +77,9 @@ func processCommand() error {
 		return fmt.Errorf("failed to unmarshal config [%s]", err.Error())
 	}
 
+	if common.ComponentInPipeline(options.Components, "azfiles") {
+		return fmt.Errorf("mount all is not supported with azfiles; mount each share separately")
+	}
 	if common.ComponentInPipeline(options.Components, "distributed_cache") ||
 		options.DistributedCache.isConfigured() {
 		return fmt.Errorf("mount all isn't supported with distributed cache; mount each container separately")

@@ -572,6 +572,9 @@ func (suite *utilTestSuite) TestComponentExists() {
 }
 
 func (suite *utilTestSuite) TestValidatePipeline() {
+	suite.NoError(ValidatePipeline([]string{"libfuse", "azfiles"}))
+	suite.Error(ValidatePipeline([]string{"libfuse", "attr_cache", "azfiles"}))
+	suite.Error(ValidatePipeline([]string{"libfuse", "azfiles", "azstorage"}))
 	err := ValidatePipeline([]string{"libfuse", "file_cache", "block_cache", "azstorage"})
 	suite.Error(err)
 

@@ -2,6 +2,10 @@
 This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/azure-storage-fuse/releases/tag/blobfuse2-2.5.7-preview.1), listed below.
 
 **Features**
+- Add an experimental `azfiles` backend for mounting an SMB-enabled Azure Files share over HTTPS. Writable opens default to exclusive whole-file leases. A separate shared-range mode supports disjoint writes to pre-sized files; distributed byte-range locks require native SMB.
+
+**Breaking Changes**
+- Rebuild custom `.so` components against the matching source, Go toolchain and build settings: the create and rename options now carry additional flags.
 
 **Bug Fixes**
 
