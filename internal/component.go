@@ -35,6 +35,13 @@ func (ComponentPriority) LevelTwo() ComponentPriority {
 	return ComponentPriority(300)
 }
 
+// SparseFiles is an optional capability of direct-I/O backends. Do not forward
+// it through a cache: clearing storage underneath dirty cached pages is unsafe.
+type SparseFiles interface {
+	SeekExtent(*handlemap.Handle, int64, int) (int64, error)
+	PunchHole(*handlemap.Handle, int64, int64) error
+}
+
 // Component : Base internal for every component to participate in pipeline
 type Component interface {
 	// Pipeline participation related methods

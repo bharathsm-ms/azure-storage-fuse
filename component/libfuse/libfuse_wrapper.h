@@ -119,7 +119,11 @@ static void filerest_callbacks(fuse_operations_t *opt, bool mfsymlinks)
 #ifdef __FUSE2__
     opt->ftruncate = (int (*)(const char *, off_t, fuse_file_info_t *))libfuse2_ftruncate;
     opt->flag_utime_omit_ok = 1;
+#elif FUSE_VERSION >= 310 || defined(FUSE_CAP_EXPLICIT_INVAL_DATA)
+    /* Earlier headers can report 3.2 even when the lseek slot is absent. */
+    opt->lseek = (off_t (*)(const char *, off_t, int, fuse_file_info_t *))filerest_lseek;
 #endif
+    opt->fallocate = (int (*)(const char *, int, off_t, off_t, fuse_file_info_t *))filerest_fallocate;
     opt->lock = filerest_lock;
     opt->flock = filerest_flock;
     if (!mfsymlinks) {

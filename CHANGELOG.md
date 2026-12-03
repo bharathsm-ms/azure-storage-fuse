@@ -2,6 +2,7 @@
 This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/azure-storage-fuse/releases/tag/blobfuse2-2.5.7-preview.1), listed below.
 
 **Features**
+- SMB FileREST mounts support sparse seeks on recent FUSE3 builds and can punch byte ranges without resizing a file.
 - SMB FileREST mounts can opt into `azfiles.mfsymlinks` to read and create symbolic links compatible with Linux CIFS `-o mfsymlinks`. Other clients see ordinary files.
 - SMB FileREST mounts can set modification times on files and directories and return subsecond timestamps. Optional explicit UID/GID-to-SID maps enable protected ACLs at creation and a fail-closed subset of `chmod` and `chown`.
 - Add an experimental `azfiles` backend for mounting an SMB-enabled Azure Files share over HTTPS. Writable opens default to exclusive whole-file leases. A separate shared-range mode supports disjoint writes to pre-sized files; distributed byte-range locks require native SMB.

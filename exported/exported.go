@@ -24,6 +24,7 @@ type BaseComponent = internal.BaseComponent
 
 // Type aliases for component
 type Component = internal.Component
+type SparseFiles = internal.SparseFiles
 
 type ComponentPriority = internal.ComponentPriority
 

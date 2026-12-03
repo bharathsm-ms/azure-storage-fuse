@@ -15,7 +15,44 @@ import (
 	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/internal"
 	"github.com/Azure/azure-storage-fuse/v2/internal/handlemap"
+	"golang.org/x/sys/unix"
 )
+
+//export filerest_lseek
+func filerest_lseek(_ *C.char, off C.off_t, whence C.int, fi *C.fuse_file_info_t) C.off_t {
+	_, h, ok := loadFileHandle(fi)
+	if !ok {
+		return -C.EBADF
+	}
+	s, ok := fuseFS.NextComponent().(internal.SparseFiles)
+	if !ok {
+		return -C.EOPNOTSUPP
+	}
+	n, err := s.SeekExtent(h, int64(off), int(whence))
+	if err != nil {
+		return -C.off_t(fuseFS.operationErrno(err))
+	}
+	return C.off_t(n)
+}
+
+//export filerest_fallocate
+func filerest_fallocate(_ *C.char, mode C.int, off, length C.off_t, fi *C.fuse_file_info_t) C.int {
+	if mode != unix.FALLOC_FL_PUNCH_HOLE|unix.FALLOC_FL_KEEP_SIZE {
+		return -C.EOPNOTSUPP
+	}
+	_, h, ok := loadFileHandle(fi)
+	if !ok {
+		return -C.EBADF
+	}
+	s, ok := fuseFS.NextComponent().(internal.SparseFiles)
+	if !ok {
+		return -C.EOPNOTSUPP
+	}
+	if err := s.PunchHole(h, int64(off), int64(length)); err != nil {
+		return -C.int(fuseFS.operationErrno(err))
+	}
+	return 0
+}
 
 func creationIdentity(mode C.mode_t) (fs.FileMode, *internal.Ownership) {
 	if !fuseFS.mappedPermissions {

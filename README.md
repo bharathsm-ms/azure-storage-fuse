@@ -29,6 +29,8 @@ blobfuse2 unmount "$HOME/azurefiles"
 
 Use the pipeline `components: [libfuse, azfiles]`. File and directory creation, listing, rename, delete, truncate, and range I/O go directly to the share. Blob caches, FUSE writeback and kernel data/metadata caching are disabled for this backend.
 
+**Sparse files.** Use `fallocate --punch-hole --keep-size` to zero a byte range without changing the file size. FileREST frees complete 512-byte sectors; partially covered sectors can remain allocated. An operation past EOF does not extend the file. FUSE3 builds with recent libfuse headers (3.10 or later recommended) support `SEEK_DATA`/`SEEK_HOLE` for sparse-aware copies; FUSE2 has no seek callback. Other allocation modes, including guaranteed preallocation, are not implemented.
+
 | `azfiles.write-mode` | Concurrent writes |
 |---|---|
 | `exclusive` (default) | Each writable open holds a whole-file Azure Files lease until the last close. A competing writer gets `EBUSY`; readers can still read. Append and truncate use the writer's lease. |
