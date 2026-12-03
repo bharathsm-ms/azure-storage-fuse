@@ -42,13 +42,15 @@ type CloseDirOptions struct {
 }
 
 type RenameDirOptions struct {
-	Src string
-	Dst string
+	Src       string
+	Dst       string
+	NoReplace bool
 }
 
 type CreateFileOptions struct {
-	Name string
-	Mode os.FileMode
+	Name  string
+	Mode  os.FileMode
+	Flags int
 }
 
 type DeleteFileOptions struct {
@@ -66,10 +68,11 @@ type ReleaseFileOptions struct {
 }
 
 type RenameFileOptions struct {
-	Src     string
-	Dst     string
-	SrcAttr *ObjAttr
-	DstAttr *ObjAttr
+	Src       string
+	Dst       string
+	SrcAttr   *ObjAttr
+	DstAttr   *ObjAttr
+	NoReplace bool
 }
 
 type ReadFileOptions struct {
