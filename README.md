@@ -33,6 +33,8 @@ Use the pipeline `components: [libfuse, azfiles]`. File and directory creation, 
 
 **File identity.** `stat` and `readdir` expose the Azure file ID as the inode number. When FUSE supplies a regular-file handle, `fstat` uses [Get File Properties by File ID](https://learn.microsoft.com/en-us/rest/api/storageservices/get-file-properties-by-file-id) rather than looking up its old name (SMB, service version 2026-04-06 or later). Linux can also send `fstat` as a path-only request. FileFuse tracks renames made through the same mount; if another client reuses a name while its old file is still open, ambiguous path-only attribute requests return `ESTALE` until the old handle closes. This does not make content I/O or unlink-while-open POSIX-compatible.
 
+**Create.** When two clients race to create a regular file, `O_CREAT` without `O_EXCL` opens the winner subject to its permissions and writer leases; `O_EXCL` returns `EEXIST` to the loser. To repeat these checks on a test share, run [the POSIX mount test](test/scripts/test_azfiles_posix.py) with `python3 test/scripts/test_azfiles_posix.py /mnt/exclusive-a /mnt/exclusive-b`.
+
 | `azfiles.write-mode` | Concurrent writes |
 |---|---|
 | `exclusive` (default) | Each writable open holds a whole-file Azure Files lease until the last close. A competing writer gets `EBUSY`; readers can still read. Append and truncate use the writer's lease. |

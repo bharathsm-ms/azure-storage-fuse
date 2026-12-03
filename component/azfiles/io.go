@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"slices"
+	"strconv"
 	"sync"
 	"syscall"
 
@@ -91,10 +93,10 @@ func (s *openedFile) size(l *lease.FileClient) (int64, error) {
 	return *p.ContentLength, nil
 }
 
-func (b *backend) open(name string, flags int, l *lease.FileClient) (h *handlemap.Handle, err error) {
+func (b *backend) open(name string, flags int, l *lease.FileClient, expectedID string) (h *handlemap.Handle, err error) {
 	b.namespaceMu.RLock()
 	defer b.namespaceMu.RUnlock()
-	s := &openedFile{client: b.file(name), flags: flags, lease: l}
+	s := &openedFile{client: b.file(name), flags: flags, lease: l, id: expectedID}
 	defer func() {
 		if err != nil && s.lease != nil {
 			err = errors.Join(err, b.release(s.lease))
@@ -143,11 +145,51 @@ func (b *backend) OpenFile(o internal.OpenFileOptions) (*handlemap.Handle, error
 	if !validName(o.Name) {
 		return nil, syscall.EINVAL
 	}
-	return b.open(o.Name, o.Flags, nil)
+	return b.open(o.Name, o.Flags, nil, "")
 }
 
+var errOpenWinner = fmt.Errorf("destination won create race: %w", syscall.EEXIST)
+
 func (b *backend) CreateFile(o internal.CreateFileOptions) (*handlemap.Handle, error) {
-	return b.create(o, nil)
+	h, err := b.create(o, nil)
+	// Only the no-replace rename colliding, with *successful* staging cleanup,
+	// permits this retry. A joined cleanup error must reach the caller.
+	if err != errOpenWinner {
+		return h, err
+	}
+	a, err := b.GetAttr(internal.GetAttrOptions{Name: o.Name})
+	if err != nil {
+		return nil, err
+	}
+	if a.IsDir() {
+		return nil, syscall.EISDIR
+	}
+	if a.IsSymlink() {
+		if o.Flags&syscall.O_NOFOLLOW != 0 {
+			return nil, syscall.ELOOP
+		}
+		return nil, syscall.EAGAIN // retry pathname resolution in the kernel
+	}
+	// The kernel checked the parent for creation, not the winner for open.
+	if b.ids != nil && !allowsOpen(a, o) {
+		return nil, syscall.EACCES
+	}
+	return b.open(o.Name, o.Flags, nil, strconv.FormatUint(a.Inode, 10))
+}
+
+func allowsOpen(a *internal.ObjAttr, o internal.CreateFileOptions) bool {
+	if o.Owner == nil || a.Owner == nil {
+		return false
+	}
+	bits := a.Mode
+	if o.Owner.UID == a.Owner.UID {
+		bits >>= 6
+	} else if o.Owner.GID == a.Owner.GID || slices.Contains(o.Groups, a.Owner.GID) {
+		bits >>= 3
+	}
+	read := o.Flags&syscall.O_ACCMODE != syscall.O_WRONLY
+	write := o.Flags&syscall.O_ACCMODE != syscall.O_RDONLY || o.Flags&syscall.O_TRUNC != 0
+	return (!read || bits&4 != 0) && (!write || bits&2 != 0)
 }
 
 func (b *backend) create(o internal.CreateFileOptions, marker []byte) (h *handlemap.Handle, err error) {
@@ -219,6 +261,9 @@ func (b *backend) create(o internal.CreateFileOptions, marker []byte) (h *handle
 		_, cleanup := f.Delete(ctx, &file.DeleteOptions{LeaseAccessConditions: conditions(l)})
 		if cleanup == nil || fileerror.HasCode(cleanup, fileerror.ResourceNotFound) {
 			b.leases.Delete(l)
+			if renameAttempted && marker == nil && o.Flags&(syscall.O_CREAT|syscall.O_EXCL) == syscall.O_CREAT && errors.Is(serviceError(err), syscall.EEXIST) {
+				return nil, errOpenWinner
+			}
 			return nil, serviceError(err)
 		}
 		return nil, errors.Join(serviceError(err), serviceError(cleanup))
@@ -228,7 +273,7 @@ func (b *backend) create(o internal.CreateFileOptions, marker []byte) (h *handle
 	if marker != nil {
 		return nil, b.release(dstLease)
 	}
-	return b.open(o.Name, o.Flags, dstLease)
+	return b.open(o.Name, o.Flags, dstLease, "")
 }
 
 func state(h *handlemap.Handle) (*openedFile, error) {

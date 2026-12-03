@@ -177,34 +177,58 @@ func (s *filesSuite) TestRejectUnsafeConfiguration() {
 }
 
 func (s *filesSuite) TestCreateDoesNotModifyExistingDestination() {
-	var id string
-	b := s.server(func(w http.ResponseWriter, r *http.Request) {
-		s.Equal("directory", r.URL.Query().Get("restype"))
-		s.Contains(r.URL.Path, "/parent/.filefuse-")
-		w.WriteHeader(http.StatusCreated)
-	}, func(w http.ResponseWriter, r *http.Request) {
-		s.True(strings.HasSuffix(r.URL.Path, "/new"))
-		w.WriteHeader(http.StatusCreated)
-	},
-		s.acquire(&id), func(w http.ResponseWriter, r *http.Request) {
-			s.Equal("/account/share/parent/existing", r.URL.Path)
-			s.Equal("rename", r.URL.Query().Get("comp"))
-			s.Equal(id, r.Header.Get("x-ms-source-lease-id"))
-			s.NotEqual("true", r.Header.Get("x-ms-file-rename-replace-if-exists"))
-			serviceFailure(w, 409, "ResourceAlreadyExists")
-		}, func(w http.ResponseWriter, r *http.Request) {
-			s.Equal(http.MethodDelete, r.Method)
-			s.Contains(r.URL.Path, "/.filefuse-")
-			s.Equal(id, r.Header.Get("x-ms-lease-id"))
-			w.WriteHeader(http.StatusAccepted)
-		}, func(w http.ResponseWriter, r *http.Request) {
-			s.Equal(http.MethodDelete, r.Method)
+	for _, tc := range []struct {
+		flags    int
+		changeID bool
+		want     error
+	}{
+		{syscall.O_CREAT | syscall.O_EXCL | syscall.O_RDWR, false, syscall.EEXIST},
+		{syscall.O_CREAT | syscall.O_RDONLY, false, nil},
+		{syscall.O_CREAT | syscall.O_RDONLY, true, syscall.ESTALE},
+	} {
+		var id string
+		steps := []request{func(w http.ResponseWriter, r *http.Request) {
 			s.Equal("directory", r.URL.Query().Get("restype"))
-			w.WriteHeader(http.StatusAccepted)
-		})
-	_, err := b.CreateFile(internal.CreateFileOptions{Name: "parent/existing", Flags: syscall.O_RDWR})
-	s.ErrorIs(err, syscall.EEXIST)
-	s.NoError(b.Stop())
+			s.Contains(r.URL.Path, "/parent/.filefuse-")
+			w.WriteHeader(http.StatusCreated)
+		}, func(w http.ResponseWriter, r *http.Request) {
+			s.True(strings.HasSuffix(r.URL.Path, "/new"))
+			w.WriteHeader(http.StatusCreated)
+		},
+			s.acquire(&id), func(w http.ResponseWriter, r *http.Request) {
+				s.Equal("/account/share/parent/existing", r.URL.Path)
+				s.Equal("rename", r.URL.Query().Get("comp"))
+				s.Equal(id, r.Header.Get("x-ms-source-lease-id"))
+				s.NotEqual("true", r.Header.Get("x-ms-file-rename-replace-if-exists"))
+				serviceFailure(w, 409, "ResourceAlreadyExists")
+			}, func(w http.ResponseWriter, r *http.Request) {
+				s.Equal(http.MethodDelete, r.Method)
+				s.Contains(r.URL.Path, "/.filefuse-")
+				s.Equal(id, r.Header.Get("x-ms-lease-id"))
+				w.WriteHeader(http.StatusAccepted)
+			}, func(w http.ResponseWriter, r *http.Request) {
+				s.Equal(http.MethodDelete, r.Method)
+				s.Equal("directory", r.URL.Query().Get("restype"))
+				w.WriteHeader(http.StatusAccepted)
+			}}
+		if tc.flags&syscall.O_EXCL == 0 {
+			winner := "359"
+			if tc.changeID {
+				winner = "360"
+			}
+			steps = append(steps, s.properties("359", 17, nil), s.properties(winner, 17, nil))
+		}
+		b := s.server(steps...)
+		h, err := b.CreateFile(internal.CreateFileOptions{Name: "parent/existing", Flags: tc.flags})
+		if tc.want == nil {
+			s.Require().NoError(err)
+			s.EqualValues(17, h.Size)
+			s.NoError(b.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+		} else {
+			s.ErrorIs(err, tc.want)
+		}
+		s.NoError(b.Stop())
+	}
 }
 
 func (s *filesSuite) TestFailedReleaseIsRetriedAtUnmount() {

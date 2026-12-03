@@ -709,6 +709,13 @@ func libfuse_create(path *C.char, mode C.mode_t, fi *C.fuse_file_info_t) C.int {
 	opts := internal.CreateFileOptions{Name: name, Mode: perms, Owner: owner}
 	if fuseFS.fileREST {
 		opts.Flags = int(fi.flags)
+		if owner != nil && opts.Flags&syscall.O_EXCL == 0 {
+			var err error
+			opts.Groups, err = callerGroups()
+			if err != nil {
+				return -C.int(fuseFS.operationErrno(err))
+			}
+		}
 	}
 	handle, err := fuseFS.NextComponent().CreateFile(opts)
 	if err != nil {

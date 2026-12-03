@@ -87,3 +87,15 @@ func (s *filesSuite) TestSeekCoalescesExtentsAcrossWindows() {
 	s.ErrorIs(b.PunchHole(h, 1, 1), syscall.EBADF)
 	s.NoError(b.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
 }
+
+func (s *filesSuite) TestCreateCollisionUsesWinnerPermissions() {
+	a := &internal.ObjAttr{Owner: &internal.Ownership{UID: 17, GID: 24}, Mode: 0640}
+	o := internal.CreateFileOptions{Owner: &internal.Ownership{UID: 19, GID: 25}, Flags: syscall.O_CREAT}
+	s.False(allowsOpen(a, o))
+	o.Groups = []uint32{24}
+	s.True(allowsOpen(a, o))
+	o.Flags |= syscall.O_TRUNC
+	s.False(allowsOpen(a, o))
+	o.Owner.UID = 17
+	s.True(allowsOpen(a, o))
+}

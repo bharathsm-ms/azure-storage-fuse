@@ -50,10 +50,11 @@ type RenameDirOptions struct {
 }
 
 type CreateFileOptions struct {
-	Name  string
-	Mode  os.FileMode
-	Flags int
-	Owner *Ownership
+	Name   string
+	Mode   os.FileMode
+	Flags  int
+	Owner  *Ownership
+	Groups []uint32 // supplementary groups for access checks after a create collision
 }
 
 type DeleteFileOptions struct {

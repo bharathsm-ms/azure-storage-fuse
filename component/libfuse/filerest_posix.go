@@ -20,6 +20,25 @@ import (
 	"golang.org/x/sys/unix"
 )
 
+func callerGroups() ([]uint32, error) {
+	n := C.fuse_getgroups(0, nil)
+	if n < 0 {
+		return nil, syscall.Errno(-n)
+	}
+	if n == 0 {
+		return nil, nil
+	}
+	groups := make([]uint32, n)
+	count := C.fuse_getgroups(n, (*C.gid_t)(unsafe.Pointer(&groups[0])))
+	if count < 0 {
+		return nil, syscall.Errno(-count)
+	}
+	if count > n {
+		return nil, syscall.EAGAIN
+	}
+	return groups[:count], nil
+}
+
 func (lf *Libfuse) prependDots(dir string, entries []*internal.ObjAttr) ([]*internal.ObjAttr, error) {
 	dots := []*internal.ObjAttr{{Flags: lf.lsFlags, Name: "."}, {Flags: lf.lsFlags, Name: ".."}}
 	if lf.fileREST {

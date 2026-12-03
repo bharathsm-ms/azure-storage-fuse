@@ -3,12 +3,14 @@
 
 """Run against two exclusive FileFuse mounts of the same disposable SMB test share."""
 
+import concurrent.futures
 import ctypes
 import errno
 import os
 from pathlib import Path
 import subprocess
 import sys
+import threading
 import uuid
 
 
@@ -83,6 +85,53 @@ def check(a, b):
             assert listing[moved] == orig.st_ino
         print(f"PASS: {who} rename/recreate, fstat identity and readdir inode", flush=True)
 
+    for i in range(4):
+        for excl in (False, True):
+            name = f"create-{i}-{int(excl)}"
+            barrier = threading.Barrier(2)
+
+            def create(root):
+                barrier.wait(timeout=10)
+                try:
+                    fd = os.open(root / name, os.O_CREAT | os.O_RDONLY | (os.O_EXCL if excl else 0), 0o644)
+                except FileExistsError:
+                    return None
+                try:
+                    return os.fstat(fd).st_ino
+                finally:
+                    os.close(fd)
+
+            with concurrent.futures.ThreadPoolExecutor(2) as pool:
+                results = list(pool.map(create, (a, b)))
+            winner = (a / name).stat().st_ino
+            assert results.count(winner) == (1 if excl else 2) and results.count(None) == int(excl), results
+            (a / name).unlink()
+    for i in range(4):
+        name = f"exclusive-writers-{i}"
+        start = threading.Barrier(2)
+        finish = threading.Barrier(2)
+
+        def race_writer(root):
+            start.wait(timeout=10)
+            fd = None
+            try:
+                try:
+                    fd = os.open(root / name, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+                    result = 0
+                except OSError as exc:
+                    result = exc.errno
+                finish.wait(timeout=15)
+                return result
+            finally:
+                if fd is not None:
+                    os.close(fd)
+
+        with concurrent.futures.ThreadPoolExecutor(2) as pool:
+            results = list(pool.map(race_writer, (a, b)))
+        assert sorted(results) == [0, errno.EEXIST], results
+        (a/name).unlink()
+    print("PASS: racing non-exclusive and exclusive creates across two mounts", flush=True)
+
 
 if __name__ == "__main__":
     a, b = map(Path, sys.argv[1:])
@@ -96,6 +145,8 @@ if __name__ == "__main__":
         check(a, b)
     finally:
         names = ["sparse", "copy-source", "copy-dest", "local-old", "local-new", "remote-old", "remote-new"]
+        for i in range(4):
+            names.extend((f"create-{i}-0", f"create-{i}-1", f"exclusive-writers-{i}"))
         for entry in names:
             (a / entry).unlink(missing_ok=True)
         a.rmdir()

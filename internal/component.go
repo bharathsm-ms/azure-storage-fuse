@@ -74,7 +74,8 @@ type Component interface {
 
 	// File operations
 	//CreateFile Implementation expectations
-	//1. must return ErrExist if file already exists
+	//1. must return ErrExist if file already exists, except a non-exclusive
+	// O_CREAT open on FileREST may open the winner with its existing permissions.
 	CreateFile(CreateFileOptions) (*handlemap.Handle, error)
 	DeleteFile(DeleteFileOptions) error
 
