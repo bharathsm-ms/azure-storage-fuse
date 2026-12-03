@@ -176,18 +176,22 @@ func (b *backend) setProperties(name string, h *handlemap.Handle, mtime *time.Ti
 	return serviceError(err)
 }
 
+// Borrow only for lease-conditioned requests; the opener retains ownership.
+func (b *backend) localLease(path string) (l *lease.FileClient) {
+	b.leases.Range(func(k, url any) bool {
+		if url == path {
+			l = k.(*lease.FileClient)
+			return false
+		}
+		return true
+	})
+	return l
+}
+
 func (b *backend) setFileProperties(s *openedFile, p *file.SMBProperties, change changePermissions) error {
-	// A path-based chmod or touch may target a writer already open on this mount.
-	// Borrow its lease only for a conditional request; never release a borrowed lease.
 	l := s.lease
 	if l == nil {
-		b.leases.Range(func(k, url any) bool {
-			if url == s.client.URL() {
-				l = k.(*lease.FileClient)
-				return false
-			}
-			return true
-		})
+		l = b.localLease(s.client.URL())
 	}
 	update := func(l *lease.FileClient) error {
 		ctx := context.Background()

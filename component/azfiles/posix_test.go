@@ -37,6 +37,23 @@ func (s *filesSuite) TestDescriptorAttrUsesOnlyOriginalID() {
 	s.NoError(b.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
 }
 
+func (s *filesSuite) TestTruncateBorrowsOnlyMatchingLease() {
+	var id string
+	b := s.server(s.acquire(&id), s.properties("35", 73, &id), s.properties("35", 73, nil),
+		s.properties("35", 73, &id), func(w http.ResponseWriter, r *http.Request) {
+			s.Equal(id, r.Header.Get("x-ms-lease-id"))
+			s.Equal("12", r.Header.Get("x-ms-content-length"))
+		}, s.properties("42", 15, nil), func(w http.ResponseWriter, r *http.Request) {
+			s.Equal("release", r.Header.Get("x-ms-lease-action"))
+		})
+	h, err := b.OpenFile(internal.OpenFileOptions{Name: "file", Flags: syscall.O_RDWR})
+	s.Require().NoError(err)
+	o := internal.TruncateFileOptions{Name: "file", NewSize: 12}
+	s.NoError(b.TruncateFile(o))
+	s.ErrorIs(b.TruncateFile(o), syscall.ESTALE)
+	s.NoError(b.ReleaseFile(internal.ReleaseFileOptions{Handle: h}))
+}
+
 func (s *filesSuite) TestPunchClampsAtEOFUnderLease() {
 	var id string
 	b := s.server(s.properties("83", 3001, nil), s.acquire(&id), s.properties("83", 3001, &id),

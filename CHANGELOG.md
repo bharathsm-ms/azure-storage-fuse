@@ -11,7 +11,7 @@ This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/
 - Rebuild custom `.so` components against the matching source, Go toolchain and build settings: file, directory and link creation, rename, attribute and ownership types have changed. Attribute requests can now carry a file handle and returned attributes an inode number. Components implementing the interface directly must add `SetMtime`; components embedding `BaseComponent` inherit its forwarding method.
 
 **Bug Fixes**
-- FileREST non-exclusive create races open the winning regular file without replacing it.
+- FileREST non-exclusive create races open the winning regular file without replacing it. Path-based truncate can reuse this mount's writer lease without bypassing a different client's lease.
 - FUSE3 directory listings now return `.` and `..` before the first child, including when a directory is empty or the listing is rewound.
 
 **Other Changes**

@@ -456,6 +456,13 @@ func (b *backend) TruncateFile(o internal.TruncateFileOptions) error {
 			return syscall.EINVAL
 		}
 		s = &openedFile{client: b.file(o.Name)}
+		if _, err := s.size(nil); err != nil {
+			return err
+		}
+		if b.ambiguousPath(s.client.URL(), s.id) {
+			return syscall.ESTALE
+		}
+		s.lease = b.localLease(s.client.URL())
 	}
 	return b.withWriter(s, func(l *lease.FileClient) error {
 		if _, err := s.size(l); err != nil {

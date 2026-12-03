@@ -51,7 +51,11 @@ def check(a, b):
         allocate(f.fileno(), 3, len(data)+100, 50)
         assert os.fstat(f.fileno()).st_size == len(data)
         expect(errno.EOPNOTSUPP, allocate, f.fileno(), 0, 0, 512)
-    print("PASS: sparse seek, unaligned/EOF punch, size, adjacent bytes", flush=True)
+        os.truncate(a / "sparse", 1234)
+        assert os.fstat(f.fileno()).st_size == 1234
+        expect(errno.EBUSY, os.truncate, b / "sparse", 19)
+        assert os.fstat(f.fileno()).st_size == 1234
+    print("PASS: sparse seek, unaligned/EOF punch, size, adjacent bytes, local and foreign leases", flush=True)
 
     with (a / "copy-source").open("xb", buffering=0) as f:
         f.write(b"start")
