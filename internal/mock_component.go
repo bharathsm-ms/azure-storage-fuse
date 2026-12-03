@@ -71,6 +71,18 @@ func (mr *MockComponentMockRecorder) Chown(arg0 interface{}) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "Chown", reflect.TypeOf((*MockComponent)(nil).Chown), arg0)
 }
 
+func (m *MockComponent) SetMtime(arg0 SetMtimeOptions) error {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "SetMtime", arg0)
+	ret0, _ := ret[0].(error)
+	return ret0
+}
+
+func (mr *MockComponentMockRecorder) SetMtime(arg0 interface{}) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "SetMtime", reflect.TypeOf((*MockComponent)(nil).SetMtime), arg0)
+}
+
 // CloseDir mocks base method.
 func (m *MockComponent) CloseDir(arg0 CloseDirOptions) error {
 	m.ctrl.T.Helper()

@@ -35,6 +35,13 @@ func (ComponentPriority) LevelTwo() ComponentPriority {
 	return ComponentPriority(300)
 }
 
+// SparseFiles is an optional capability of direct-I/O backends. Do not forward
+// it through a cache: clearing storage underneath dirty cached pages is unsafe.
+type SparseFiles interface {
+	SeekExtent(*handlemap.Handle, int64, int) (int64, error)
+	PunchHole(*handlemap.Handle, int64, int64) error
+}
+
 // Component : Base internal for every component to participate in pipeline
 type Component interface {
 	// Pipeline participation related methods
@@ -67,7 +74,8 @@ type Component interface {
 
 	// File operations
 	//CreateFile Implementation expectations
-	//1. must return ErrExist if file already exists
+	//1. must return ErrExist if file already exists, except a non-exclusive
+	// O_CREAT open on FileREST may open the winner with its existing permissions.
 	CreateFile(CreateFileOptions) (*handlemap.Handle, error)
 	DeleteFile(DeleteFileOptions) error
 
@@ -110,6 +118,7 @@ type Component interface {
 	// SetAttr is implemented by the following functions in libfuse High level API.
 	Chmod(ChmodOptions) error
 	Chown(ChownOptions) error
+	SetMtime(SetMtimeOptions) error
 	TruncateFile(TruncateFileOptions) error
 
 	GetFileBlockOffsets(options GetFileBlockOffsetsOptions) (*common.BlockOffsetList, error)

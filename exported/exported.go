@@ -24,6 +24,7 @@ type BaseComponent = internal.BaseComponent
 
 // Type aliases for component
 type Component = internal.Component
+type SparseFiles = internal.SparseFiles
 
 type ComponentPriority = internal.ComponentPriority
 
@@ -60,6 +61,8 @@ type ReadLinkOptions = internal.ReadLinkOptions
 type GetAttrOptions = internal.GetAttrOptions
 type ChmodOptions = internal.ChmodOptions
 type ChownOptions = internal.ChownOptions
+type SetMtimeOptions = internal.SetMtimeOptions
+type Ownership = internal.Ownership
 type StageDataOptions = internal.StageDataOptions
 type CommitDataOptions = internal.CommitDataOptions
 type CommittedBlock = internal.CommittedBlock

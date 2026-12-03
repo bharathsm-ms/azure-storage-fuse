@@ -37,6 +37,10 @@ const (
 	PropFlagModeDefault // TODO: Does this sound better as ModeDefault or DefaultMode? The getter would be IsModeDefault or IsDefaultMode
 )
 
+type Ownership struct {
+	UID, GID uint32
+}
+
 // ObjAttr : Attributes of any file/directory
 type ObjAttr struct {
 	Mtime    time.Time          // modified time
@@ -44,7 +48,9 @@ type ObjAttr struct {
 	Ctime    time.Time          // change time
 	Crtime   time.Time          // creation time
 	Size     int64              // size of the file/directory
+	Inode    uint64             // stable within the mount when supplied
 	Mode     os.FileMode        // permissions in 0xxx format
+	Owner    *Ownership         // nil when ownership is synthesized by the mount
 	Flags    common.BitMap64    // flags
 	Path     string             // full path
 	Name     string             // base name of the path

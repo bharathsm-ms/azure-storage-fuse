@@ -5,13 +5,15 @@ package internal
 
 import (
 	"os"
+	"time"
 
 	"github.com/Azure/azure-storage-fuse/v2/internal/handlemap"
 )
 
 type CreateDirOptions struct {
-	Name string
-	Mode os.FileMode
+	Name  string
+	Mode  os.FileMode
+	Owner *Ownership
 }
 
 type DeleteDirOptions struct {
@@ -48,9 +50,11 @@ type RenameDirOptions struct {
 }
 
 type CreateFileOptions struct {
-	Name  string
-	Mode  os.FileMode
-	Flags int
+	Name   string
+	Mode   os.FileMode
+	Flags  int
+	Owner  *Ownership
+	Groups []uint32 // supplementary groups for access checks after a create collision
 }
 
 type DeleteFileOptions struct {
@@ -141,11 +145,13 @@ type UnlinkFileOptions struct {
 type CreateLinkOptions struct {
 	Name   string
 	Target string
+	Owner  *Ownership
 }
 
 type ReadLinkOptions struct {
 	Name string
-	// Size is the length of the link target as reported by GetAttr and must be set by the caller.
+	// Size is the length of the link target as reported by GetAttr. Set it unless
+	// the backend reads a self-describing fixed-size marker (azfiles mfsymlinks).
 	// Implementations may use it to size the read instead of looking the target up again, so a
 	// Size of 0 can yield an empty target.
 	Size int64
@@ -153,18 +159,27 @@ type ReadLinkOptions struct {
 
 type GetAttrOptions struct {
 	Name             string
+	Handle           *handlemap.Handle
 	RetrieveMetadata bool
 }
 
 type ChmodOptions struct {
-	Name string
-	Mode os.FileMode
+	Name   string
+	Mode   os.FileMode
+	Handle *handlemap.Handle
 }
 
 type ChownOptions struct {
-	Name  string
-	Owner int
-	Group int
+	Name   string
+	Owner  int
+	Group  int
+	Handle *handlemap.Handle
+}
+
+type SetMtimeOptions struct {
+	Name   string
+	Handle *handlemap.Handle
+	Mtime  time.Time
 }
 
 type StageDataOptions struct {
