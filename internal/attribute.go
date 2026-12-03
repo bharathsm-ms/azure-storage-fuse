@@ -37,6 +37,10 @@ const (
 	PropFlagModeDefault // TODO: Does this sound better as ModeDefault or DefaultMode? The getter would be IsModeDefault or IsDefaultMode
 )
 
+type Ownership struct {
+	UID, GID uint32
+}
+
 // ObjAttr : Attributes of any file/directory
 type ObjAttr struct {
 	Mtime    time.Time          // modified time

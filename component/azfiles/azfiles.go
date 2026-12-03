@@ -36,6 +36,7 @@ type options struct {
 
 type backend struct {
 	internal.BaseComponent
+	ids    *sidMap
 	root   *directory.Client
 	share  *share.Client
 	quota  uint64 // bytes
