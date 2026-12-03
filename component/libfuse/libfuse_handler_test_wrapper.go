@@ -196,30 +196,43 @@ func testReaddir(suite *libfuseTestSuite) {
 	first := internal.StreamDirOptions{Name: "dir/", Offset: 0, Token: "", Count: common.MaxDirListCount}
 	second := internal.StreamDirOptions{Name: "dir/", Offset: 3, Token: "second", Count: common.MaxDirListCount}
 
-	// The reply has room for two entries, so serving the first block takes two readdirs
+	// A one-entry buffer can fill between "." and "..".
 	suite.mock.EXPECT().StreamDir(first).Return(dirEntries("a", "b", "c"), "second", nil)
-	ret, names, offsets := readdirEntries(fi, 0, 2)
-	suite.assert.Equal(C.int(0), ret)
-	suite.assert.Equal([]string{"a", "b"}, names)
-	suite.assert.Equal([]int64{1, 2}, offsets)
+	ret, names, offsets := readdirEntries(fi, 0, 1)
+	suite.Require().Equal(C.int(0), ret)
+	suite.Require().Equal([]string{"."}, names)
+	suite.assert.Equal([]int64{1}, offsets)
 
-	// rewinddir()
+	_, names, offsets = readdirEntries(fi, 1, 2)
+	suite.assert.Equal([]string{"..", "a"}, names)
+	suite.assert.Equal([]int64{2, 3}, offsets)
+
+	// Rewind before the first page is exhausted.
 	suite.mock.EXPECT().StreamDir(first).Return(dirEntries("a", "b", "c"), "second", nil)
-	_, names, _ = readdirEntries(fi, 0, 2)
-	suite.assert.Equal([]string{"a", "b"}, names)
+	_, names, offsets = readdirEntries(fi, 0, 3)
+	suite.assert.Equal([]string{".", "..", "a"}, names)
+	suite.assert.Equal([]int64{1, 2, 3}, offsets)
 
-	_, names, offsets = readdirEntries(fi, 2, 8)
-	suite.assert.Equal([]string{"c"}, names)
-	suite.assert.Equal([]int64{3}, offsets)
+	_, names, offsets = readdirEntries(fi, 3, 8)
+	suite.assert.Equal([]string{"b", "c"}, names)
+	suite.assert.Equal([]int64{4, 5}, offsets)
 
 	suite.mock.EXPECT().StreamDir(second).Return(dirEntries("d"), "", nil)
-	_, names, offsets = readdirEntries(fi, 3, 8)
+	_, names, offsets = readdirEntries(fi, 5, 8)
 	suite.assert.Equal([]string{"d"}, names)
-	suite.assert.Equal([]int64{4}, offsets)
+	suite.assert.Equal([]int64{6}, offsets)
 
 	// The listing is complete
-	ret, names, _ = readdirEntries(fi, 4, 8)
+	ret, names, _ = readdirEntries(fi, 6, 8)
 	suite.assert.Equal(C.int(0), ret)
+	suite.assert.Empty(names)
+
+	// Rewind and relist. Even an empty directory contains both dot entries.
+	suite.mock.EXPECT().StreamDir(first).Return(nil, "", nil)
+	_, names, offsets = readdirEntries(fi, 0, 8)
+	suite.assert.Equal([]string{".", ".."}, names)
+	suite.assert.Equal([]int64{1, 2}, offsets)
+	_, names, _ = readdirEntries(fi, 2, 8)
 	suite.assert.Empty(names)
 
 	suite.assert.Equal(C.int(0), libfuse_releasedir(path, fi))

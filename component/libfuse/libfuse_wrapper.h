@@ -114,17 +114,23 @@ static int filerest_flock(const char *path, fuse_file_info_t *fi, int op)
     return -EOPNOTSUPP;
 }
 
-static void filerest_callbacks(fuse_operations_t *opt)
+static void filerest_callbacks(fuse_operations_t *opt, bool mfsymlinks)
 {
 #ifdef __FUSE2__
     opt->ftruncate = (int (*)(const char *, off_t, fuse_file_info_t *))libfuse2_ftruncate;
+    opt->fgetattr = (int (*)(const char *, stat_t *, fuse_file_info_t *))libfuse2_fgetattr;
+    opt->flag_utime_omit_ok = 1;
+#elif FUSE_VERSION >= 310 || defined(FUSE_CAP_EXPLICIT_INVAL_DATA)
+    /* Earlier headers can report 3.2 even when the lseek slot is absent. */
+    opt->lseek = (off_t (*)(const char *, off_t, int, fuse_file_info_t *))filerest_lseek;
 #endif
+    opt->fallocate = (int (*)(const char *, int, off_t, off_t, fuse_file_info_t *))filerest_fallocate;
     opt->lock = filerest_lock;
     opt->flock = filerest_flock;
-    opt->chown = NULL;
-    opt->utimens = NULL;
-    opt->symlink = NULL;
-    opt->readlink = NULL;
+    if (!mfsymlinks) {
+        opt->symlink = NULL;
+        opt->readlink = NULL;
+    }
 }
 
 // Main method to start fuse loop which will fork and send us callbacks
@@ -175,11 +181,18 @@ static int get_root_properties(stat_t *stbuf)
     return 0;
 }
 
-static int fill_dir_entry(fuse_fill_dir_t filler, void *buf, char *name, stat_t *stbuf, off_t off)
+#define FUSE_DOT_ENTRY_COUNT 2
+
+static int fill_dir_entry(fuse_fill_dir_t filler, void *buf, char *name, stat_t *stbuf, off_t off
+#ifndef __FUSE2__
+    , bool full_attrs
+#endif
+)
 {
     return filler(buf, name, stbuf, off
     #ifndef __FUSE2__
-        ,(fuse_fill_dir_flags_t) fill_dir_plus
+        /* The first two cookies represent "." and "..": only their directory type is known. */
+        ,(fuse_fill_dir_flags_t)(full_attrs && off > FUSE_DOT_ENTRY_COUNT ? fill_dir_plus : 0)
     #endif
     );
 }

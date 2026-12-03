@@ -88,12 +88,15 @@ extern int libfuse_readlink(char *path, char *buf, size_t size);
 
 extern int libfuse_fsync(char *path, int, fuse_file_info_t *fi);
 extern int libfuse_fsyncdir(char *path, int, fuse_file_info_t *);
+extern int filerest_fallocate(char *path, int mode, off_t off, off_t len, fuse_file_info_t *fi);
+extern off_t filerest_lseek(char *path, off_t off, int whence, fuse_file_info_t *fi);
 
 // chmod, chown and utimens are lib version specific so defined later
 
 #ifdef __FUSE2__
 extern void *libfuse2_init(fuse_conn_info_t *conn);
 extern int libfuse2_getattr(char *path, stat_t *stbuf);
+extern int libfuse2_fgetattr(char *path, stat_t *stbuf, fuse_file_info_t *fi);
 extern int libfuse2_readdir(char *path, void *buf, fuse_fill_dir_t filler, off_t, fuse_file_info_t *);
 extern int libfuse2_truncate(char *path, off_t off);
 extern int libfuse2_ftruncate(char *path, off_t off, fuse_file_info_t *fi);
@@ -134,9 +137,7 @@ static int native_write_file(char *path, char *buf, size_t size, off_t, fuse_fil
 // extern int libfuse_write_buf
 // extern int libfuse_read_buf
 // extern int libfuse_flock
-// extern int libfuse_fallocate
 // extern int libfuse_copyfilerange
-// extern int libfuse_lseek
 // -------------------------------------------------------------------------------------------------------------
 
 

@@ -122,7 +122,7 @@ func (lf *Libfuse) initFuse() error {
 		log.Trace("Libfuse::initFuse : Registering fuse callbacks")
 		C.populate_callbacks(&operations)
 		if lf.fileREST {
-			C.filerest_callbacks(&operations)
+			C.filerest_callbacks(&operations, C.bool(lf.mfsymlinks))
 		}
 	}
 
@@ -173,6 +173,12 @@ func populateFuseArgs(opts *C.fuse_options_t, args *C.fuse_args_t) C.int {
 
 	if opts.readonly {
 		options += ",ro"
+	}
+	if fuseFS.fileREST {
+		options += ",use_ino"
+	}
+	if fuseFS.mappedPermissions {
+		options += ",default_permissions"
 	}
 
 	if opts.umask != 0 {
@@ -313,6 +319,9 @@ func (lf *Libfuse) fillStat(attr *internal.ObjAttr, stbuf *C.stat_t) {
 
 	stbuf.st_mtim.tv_sec = C.long(attr.Mtime.Unix())
 	stbuf.st_mtim.tv_nsec = 0
+	if lf.fileREST {
+		setStatOwnershipAndTimes(attr, stbuf)
+	}
 }
 
 // File System Operations
@@ -325,11 +334,16 @@ func (lf *Libfuse) fillStat(attr *internal.ObjAttr, stbuf *C.stat_t) {
 //
 //export libfuse2_getattr
 func libfuse2_getattr(path *C.char, stbuf *C.stat_t) C.int {
+	return libfuse2_fgetattr(path, stbuf, nil)
+}
+
+//export libfuse2_fgetattr
+func libfuse2_fgetattr(path *C.char, stbuf *C.stat_t, fi *C.fuse_file_info_t) C.int {
 	name := trimFusePath(path)
 	//log.Trace("Libfuse::libfuse2_getattr : %s", name)
 
 	// Return the default configuration for the root
-	if name == "" {
+	if name == "" && !fuseFS.fileREST {
 		return C.get_root_properties(stbuf)
 	}
 
@@ -344,13 +358,16 @@ func libfuse2_getattr(path *C.char, stbuf *C.stat_t) C.int {
 	}
 
 	// Get attributes
-	attr, err := fuseFS.NextComponent().GetAttr(internal.GetAttrOptions{Name: name})
+	attr, err := fileRESTGetAttr(name, fi)
 	if err != nil {
 		return -C.int(fuseFS.operationErrno(err, syscall.ENOENT, syscall.EACCES, syscall.EINVAL))
 	}
 
 	// Populate stat
 	fuseFS.fillStat(attr, stbuf)
+	if name == "" && attr.IsDir() && !fuseFS.mappedPermissions {
+		stbuf.st_mode = C.S_IFDIR | 0777
+	}
 	return 0
 }
 
@@ -399,7 +416,8 @@ func libfuse_mkdir(path *C.char, mode C.mode_t) C.int {
 		return -C.EINVAL
 	}
 
-	err := fuseFS.NextComponent().CreateDir(internal.CreateDirOptions{Name: name, Mode: fs.FileMode(mode)})
+	perms, owner := creationIdentity(mode)
+	err := fuseFS.NextComponent().CreateDir(internal.CreateDirOptions{Name: name, Mode: perms, Owner: owner})
 	if err != nil {
 		log.Err("Libfuse::libfuse2_mkdir : Failed to create %s [%s]", name, err.Error())
 		return -C.int(fuseFS.operationErrno(err, syscall.EACCES, syscall.EEXIST, syscall.ENAMETOOLONG))
@@ -485,7 +503,7 @@ func libfuse2_readdir(_ *C.char, buf unsafe.Pointer, filler C.fuse_fill_dir_t, o
 		})
 		// The listing starts with "." and ".."
 		if err == nil && blockOffset == 0 {
-			children = append([]*internal.ObjAttr{{Flags: fuseFS.lsFlags, Name: "."}, {Flags: fuseFS.lsFlags, Name: ".."}}, children...)
+			children, err = fuseFS.prependDots(handle.Path, children)
 		}
 		return children, next, err
 	})
@@ -594,9 +612,17 @@ func libfuse_create(path *C.char, mode C.mode_t, fi *C.fuse_file_info_t) C.int {
 		return -C.EINVAL
 	}
 
-	opts := internal.CreateFileOptions{Name: name, Mode: fs.FileMode(mode)}
+	perms, owner := creationIdentity(mode)
+	opts := internal.CreateFileOptions{Name: name, Mode: perms, Owner: owner}
 	if fuseFS.fileREST {
 		opts.Flags = int(fi.flags)
+		if owner != nil && opts.Flags&syscall.O_EXCL == 0 {
+			var err error
+			opts.Groups, err = callerGroups()
+			if err != nil {
+				return -C.int(fuseFS.operationErrno(err))
+			}
+		}
 	}
 	handle, err := fuseFS.NextComponent().CreateFile(opts)
 	if err != nil {
@@ -1025,10 +1051,11 @@ func libfuse_symlink(target *C.char, link *C.char) C.int {
 		return -C.EINVAL
 	}
 
-	err := fuseFS.NextComponent().CreateLink(internal.CreateLinkOptions{Name: name, Target: targetPath})
+	_, owner := creationIdentity(0)
+	err := fuseFS.NextComponent().CreateLink(internal.CreateLinkOptions{Name: name, Target: targetPath, Owner: owner})
 	if err != nil {
 		log.Err("Libfuse::libfuse2_symlink : error linking file %s -> %s [%s]", name, targetPath, err.Error())
-		return -C.EIO
+		return -C.int(fuseFS.operationErrno(err))
 	}
 
 	libfuseStatsCollector.PushEvents(createLink, name, map[string]any{trgt: targetPath})
@@ -1054,32 +1081,10 @@ func libfuse_readlink(path *C.char, buf *C.char, size C.size_t) C.int {
 		return -C.EINVAL
 	}
 
-	attr, err := fuseFS.NextComponent().GetAttr(internal.GetAttrOptions{Name: name})
-	if err != nil {
-		log.Err("Libfuse::libfuse2_readlink : error getting attributes of link file %s [%s]", name, err.Error())
-		return -C.int(fuseFS.operationErrno(err, syscall.ENOENT))
-	}
-	if attr == nil {
-		log.Err("Libfuse::libfuse2_readlink : no attributes returned for link file %s", name)
-		return -C.EIO
-	}
-
-	maxLen := min(int64(size-1), common.MaxSymlinkTargetLen)
-	if attr.Size > maxLen {
-		log.Err("Libfuse::libfuse2_readlink : link target of %s is %d bytes, max allowed is %d", name, attr.Size, maxLen)
-		return -C.ENAMETOOLONG
-	}
-
-	targetPath, err := fuseFS.NextComponent().ReadLink(internal.ReadLinkOptions{Name: name, Size: attr.Size})
-	if err != nil {
-		log.Err("Libfuse::libfuse2_readlink : error reading link file %s [%s]", name, err.Error())
-		return -C.int(fuseFS.operationErrno(err, syscall.ENOENT))
-	}
-
-	// Do not trust the next component to have honoured Size.
-	if int64(len(targetPath)) > maxLen {
-		log.Err("Libfuse::libfuse2_readlink : link target of %s is %d bytes, max allowed is %d", name, len(targetPath), maxLen)
-		return -C.ENAMETOOLONG
+	targetPath, errno := fuseFS.readLink(name, min(int64(size-1), common.MaxSymlinkTargetLen))
+	if errno != 0 {
+		log.Err("Libfuse::libfuse2_readlink : error reading link %s [%s]", name, errno)
+		return -C.int(errno)
 	}
 
 	data := unsafe.Slice((*byte)(unsafe.Pointer(buf)), size)
@@ -1132,11 +1137,11 @@ func libfuse2_chmod(path *C.char, mode C.mode_t) C.int {
 		return -C.EINVAL
 	}
 
-	err := fuseFS.NextComponent().Chmod(
-		internal.ChmodOptions{
-			Name: name,
-			Mode: fs.FileMode(mode),
-		})
+	perms := fs.FileMode(mode)
+	if fuseFS.mappedPermissions {
+		perms &= 07777
+	}
+	err := fuseFS.NextComponent().Chmod(internal.ChmodOptions{Name: name, Mode: perms})
 	if err != nil {
 		log.Err("Libfuse::libfuse2_chmod : error in chmod of %s [%s]", name, err.Error())
 		return -C.int(fuseFS.operationErrno(err, syscall.ENOENT, syscall.EACCES))
@@ -1154,6 +1159,9 @@ func libfuse2_chmod(path *C.char, mode C.mode_t) C.int {
 func libfuse2_chown(path *C.char, uid C.uid_t, gid C.gid_t) C.int {
 	name := trimFusePath(path)
 	log.Trace("Libfuse::libfuse2_chown : %s", name)
+	if fuseFS.fileREST {
+		return fileRESTChown(name, uint32(uid), uint32(gid), nil)
+	}
 	// TODO: Implement
 	return 0
 }
@@ -1164,6 +1172,9 @@ func libfuse2_chown(path *C.char, uid C.uid_t, gid C.gid_t) C.int {
 func libfuse2_utimens(path *C.char, tv *C.timespec_t) C.int {
 	name := trimFusePath(path)
 	log.Trace("Libfuse::libfuse2_utimens : %s", name)
+	if fuseFS.fileREST {
+		return fileRESTUtimens(name, tv, nil)
+	}
 	// TODO: is the conversion from [2]timespec to *timespec ok?
 	// TODO: Implement
 	// For now this returns 0 to allow touch to work correctly
