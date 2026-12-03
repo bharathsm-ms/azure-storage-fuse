@@ -24,9 +24,20 @@ func errnoOf(err error, reported ...syscall.Errno) syscall.Errno {
 		if errors.Is(err, errno) {
 			return errno
 		}
+
 		if fsErr, ok := fsErrors[errno]; ok && errors.Is(err, fsErr) {
 			return errno
 		}
 	}
 	return syscall.EIO
+}
+
+func (lf *Libfuse) operationErrno(err error, reported ...syscall.Errno) syscall.Errno {
+	if lf.fileREST {
+		var code syscall.Errno
+		if errors.As(err, &code) {
+			return code
+		}
+	}
+	return errnoOf(err, reported...)
 }

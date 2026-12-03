@@ -6,6 +6,7 @@ package cmd
 import (
 	"fmt"
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -28,6 +29,19 @@ func (suite *genConfig) cleanupTest() {
 
 func (suite *genConfig) getDefaultLogLocation() string {
 	return "./blobfuse2.yaml"
+}
+
+func (suite *genConfig) TestAzureFilesConfig() {
+	defer suite.cleanupTest()
+	out := filepath.Join(suite.T().TempDir(), "files.yaml")
+	_, err := executeCommandC(rootCmd, "gen-config", "--azfiles", "--o", out)
+	suite.Require().NoError(err)
+	data, err := os.ReadFile(out)
+	suite.Require().NoError(err)
+	suite.Contains(string(data), "components:\n  - libfuse\n  - azfiles\n")
+	suite.Contains(string(data), "write-mode: exclusive")
+	suite.Contains(string(data), "attribute-expiration-sec: 0")
+	suite.NotContains(string(data), "azstorage")
 }
 
 func (suite *genConfig) TestNoTempPath() {

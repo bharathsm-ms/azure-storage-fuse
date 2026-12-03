@@ -121,6 +121,9 @@ func (lf *Libfuse) initFuse() error {
 		// Populate our methods to be registered to libfuse
 		log.Trace("Libfuse::initFuse : Registering fuse callbacks")
 		C.populate_callbacks(&operations)
+		if lf.fileREST {
+			C.filerest_callbacks(&operations)
+		}
 	}
 
 	log.Trace("Libfuse::initFuse : Populating fuse arguments")
@@ -336,14 +339,14 @@ func libfuse2_getattr(path *C.char, stbuf *C.stat_t) C.int {
 	}
 
 	// Desktop environments look for these files in the root of every mount, report them missing without a lookup
-	if ignoreFiles[name] {
+	if !fuseFS.fileREST && ignoreFiles[name] {
 		return -C.ENOENT
 	}
 
 	// Get attributes
 	attr, err := fuseFS.NextComponent().GetAttr(internal.GetAttrOptions{Name: name})
 	if err != nil {
-		return -C.int(errnoOf(err, syscall.ENOENT, syscall.EACCES, syscall.EINVAL))
+		return -C.int(fuseFS.operationErrno(err, syscall.ENOENT, syscall.EACCES, syscall.EINVAL))
 	}
 
 	// Populate stat
@@ -361,7 +364,7 @@ func libfuse_statfs(path *C.char, buf *C.statvfs_t) C.int {
 	attr, populated, err := fuseFS.NextComponent().StatFs()
 	if err != nil {
 		log.Err("Libfuse::libfuse2_statfs: Failed to get stats %s [%s]", name, err.Error())
-		return -C.EIO
+		return -C.int(fuseFS.operationErrno(err))
 	}
 
 	// if populated then we need to overwrite root attributes
@@ -399,7 +402,7 @@ func libfuse_mkdir(path *C.char, mode C.mode_t) C.int {
 	err := fuseFS.NextComponent().CreateDir(internal.CreateDirOptions{Name: name, Mode: fs.FileMode(mode)})
 	if err != nil {
 		log.Err("Libfuse::libfuse2_mkdir : Failed to create %s [%s]", name, err.Error())
-		return -C.int(errnoOf(err, syscall.EACCES, syscall.EEXIST, syscall.ENAMETOOLONG))
+		return -C.int(fuseFS.operationErrno(err, syscall.EACCES, syscall.EEXIST, syscall.ENAMETOOLONG))
 	}
 
 	libfuseStatsCollector.PushEvents(createDir, name, map[string]any{md: fs.FileMode(mode)})
@@ -488,7 +491,7 @@ func libfuse2_readdir(_ *C.char, buf unsafe.Pointer, filler C.fuse_fill_dir_t, o
 	})
 	if err != nil {
 		log.Err("Libfuse::libfuse2_readdir : Path %s, handle: %d, offset %d. Error in retrieval %s", handle.Path, handle.ID, offset, err.Error())
-		return -C.int(errnoOf(err, syscall.ENOENT, syscall.EACCES))
+		return -C.int(fuseFS.operationErrno(err, syscall.ENOENT, syscall.EACCES))
 	}
 
 	var stbuf C.stat_t
@@ -520,7 +523,7 @@ func libfuse_rmdir(path *C.char) C.int {
 		return -C.EINVAL
 	}
 
-	empty := fuseFS.NextComponent().IsDirEmpty(internal.IsDirEmptyOptions{Name: name})
+	empty := fuseFS.fileREST || fuseFS.NextComponent().IsDirEmpty(internal.IsDirEmptyOptions{Name: name})
 	if !empty {
 		return -C.ENOTEMPTY
 	}
@@ -528,7 +531,7 @@ func libfuse_rmdir(path *C.char) C.int {
 	err := fuseFS.NextComponent().DeleteDir(internal.DeleteDirOptions{Name: name})
 	if err != nil {
 		log.Err("Libfuse::libfuse2_rmdir : Failed to delete %s [%s]", name, err.Error())
-		return -C.int(errnoOf(err, syscall.ENOENT))
+		return -C.int(fuseFS.operationErrno(err, syscall.ENOENT))
 	}
 
 	libfuseStatsCollector.PushEvents(deleteDir, name, nil)
@@ -591,10 +594,14 @@ func libfuse_create(path *C.char, mode C.mode_t, fi *C.fuse_file_info_t) C.int {
 		return -C.EINVAL
 	}
 
-	handle, err := fuseFS.NextComponent().CreateFile(internal.CreateFileOptions{Name: name, Mode: fs.FileMode(mode)})
+	opts := internal.CreateFileOptions{Name: name, Mode: fs.FileMode(mode)}
+	if fuseFS.fileREST {
+		opts.Flags = int(fi.flags)
+	}
+	handle, err := fuseFS.NextComponent().CreateFile(opts)
 	if err != nil {
 		log.Err("Libfuse::libfuse2_create : Failed to create %s [%s]", name, err.Error())
-		return -C.int(errnoOf(err, syscall.EEXIST, syscall.EACCES, syscall.EINVAL))
+		return -C.int(fuseFS.operationErrno(err, syscall.EEXIST, syscall.EACCES, syscall.EINVAL))
 	}
 
 	handlemap.Add(handle)
@@ -645,7 +652,7 @@ func libfuse_open(path *C.char, fi *C.fuse_file_info_t) C.int {
 
 	if err != nil {
 		log.Err("Libfuse::libfuse2_open : Failed to open %s [%s]", name, err.Error())
-		return -C.int(errnoOf(err, syscall.ENOENT, syscall.EACCES))
+		return -C.int(fuseFS.operationErrno(err, syscall.ENOENT, syscall.EACCES))
 	}
 
 	handlemap.Add(handle)
@@ -694,7 +701,7 @@ func libfuse_read(path *C.char, buf *C.char, size C.size_t, off C.off_t, handleI
 	}
 	if err != nil {
 		log.Err("Libfuse::libfuse2_read : error reading file %s, handle: %d [%s]", handle.Path, handle.ID, err.Error())
-		return -C.EIO
+		return -C.int(fuseFS.operationErrno(err))
 	}
 
 	return C.int(bytesRead)
@@ -719,7 +726,10 @@ func libfuse_write(path *C.char, buf *C.char, size C.size_t, off C.off_t, handle
 
 	if err != nil {
 		log.Err("Libfuse::libfuse2_write : error writing file %s, handle: %d [%s]", handle.Path, handle.ID, err.Error())
-		return -C.EIO
+		if fuseFS.fileREST && bytesWritten > 0 {
+			return C.int(bytesWritten)
+		}
+		return -C.int(fuseFS.operationErrno(err))
 	}
 
 	return C.int(bytesWritten)
@@ -767,7 +777,7 @@ func libfuse_flush(path *C.char, fi *C.fuse_file_info_t) C.int {
 	err := fuseFS.NextComponent().FlushFile(internal.FlushFileOptions{Handle: handle})
 	if err != nil {
 		log.Err("Libfuse::libfuse2_flush : error flushing file %s, handle: %d [%s]", handle.Path, handle.ID, err.Error())
-		return -C.int(errnoOf(err, syscall.ENOENT, syscall.EACCES))
+		return -C.int(fuseFS.operationErrno(err, syscall.ENOENT, syscall.EACCES))
 	}
 
 	return 0
@@ -797,7 +807,7 @@ func libfuse_release(path *C.char, fi *C.fuse_file_info_t) C.int {
 
 	if err != nil {
 		log.Err("Libfuse::libfuse2_release : error closing file %s, handle: %d [%s]", handle.Path, handle.ID, err.Error())
-		return -C.int(errnoOf(err, syscall.ENOENT, syscall.EACCES))
+		return -C.int(fuseFS.operationErrno(err, syscall.ENOENT, syscall.EACCES))
 	}
 
 	return 0
@@ -824,7 +834,7 @@ func libfuse_fsync(path *C.char, datasync C.int, fi *C.fuse_file_info_t) C.int {
 	err := fuseFS.NextComponent().SyncFile(options)
 	if err != nil {
 		log.Err("Libfuse::libfuse2_fsync : error syncing file %s [%s]", handle.Path, err.Error())
-		return -C.EIO
+		return -C.int(fuseFS.operationErrno(err))
 	}
 
 	libfuseStatsCollector.PushEvents(syncFile, handle.Path, nil)
@@ -845,6 +855,11 @@ func libfuse_fsync(path *C.char, datasync C.int, fi *C.fuse_file_info_t) C.int {
 //
 //export libfuse2_truncate
 func libfuse2_truncate(path *C.char, off C.off_t) C.int {
+	return libfuse2_ftruncate(path, off, nil)
+}
+
+//export libfuse2_ftruncate
+func libfuse2_ftruncate(path *C.char, off C.off_t, fi *C.fuse_file_info_t) C.int {
 	name := trimFusePath(path)
 
 	log.Trace("Libfuse::libfuse2_truncate : %s size %d", name, off)
@@ -854,15 +869,23 @@ func libfuse2_truncate(path *C.char, off C.off_t) C.int {
 		return -C.EINVAL
 	}
 
+	var handle *handlemap.Handle
+	if fi != nil {
+		var ok bool
+		if _, handle, ok = loadFileHandle(fi); !ok {
+			return -C.EBADF
+		}
+	}
 	err := fuseFS.NextComponent().TruncateFile(
 		internal.TruncateFileOptions{
+			Handle:  handle,
 			Name:    name,
 			OldSize: -1,
 			NewSize: int64(off),
 		})
 	if err != nil {
 		log.Err("Libfuse::libfuse2_truncate : error truncating file %s [%s]", name, err.Error())
-		return -C.int(errnoOf(err, syscall.ENOENT))
+		return -C.int(fuseFS.operationErrno(err, syscall.ENOENT))
 	}
 
 	libfuseStatsCollector.PushEvents(truncateFile, name, map[string]any{size: int64(off)})
@@ -886,7 +909,7 @@ func libfuse_unlink(path *C.char) C.int {
 	err := fuseFS.NextComponent().DeleteFile(internal.DeleteFileOptions{Name: name})
 	if err != nil {
 		log.Err("Libfuse::libfuse2_unlink : error deleting file %s [%s]", name, err.Error())
-		return -C.int(errnoOf(err, syscall.ENOENT, syscall.EACCES))
+		return -C.int(fuseFS.operationErrno(err, syscall.ENOENT, syscall.EACCES))
 	}
 
 	libfuseStatsCollector.PushEvents(deleteFile, name, nil)
@@ -924,7 +947,7 @@ func libfuse2_rename(src *C.char, dst *C.char) C.int {
 	srcAttr, err := fuseFS.NextComponent().GetAttr(internal.GetAttrOptions{Name: srcPath})
 	if err != nil || srcAttr == nil {
 		log.Err("Libfuse::libfuse2_rename : Failed to get attributes of %s [%v]", srcPath, err)
-		return -C.int(errnoOf(err, syscall.ENOENT, syscall.EACCES, syscall.EINVAL))
+		return -C.int(fuseFS.operationErrno(err, syscall.ENOENT, syscall.EACCES, syscall.EINVAL))
 	}
 
 	// Linux VFS normally handles self-renames before FUSE. Guard direct callback
@@ -937,7 +960,7 @@ func libfuse2_rename(src *C.char, dst *C.char) C.int {
 	dstAttr, err := fuseFS.NextComponent().GetAttr(internal.GetAttrOptions{Name: dstPath})
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		log.Err("Libfuse::libfuse2_rename : Failed to get attributes of %s [%s]", dstPath, err.Error())
-		return -C.int(errnoOf(err, syscall.EACCES, syscall.EINVAL))
+		return -C.int(fuseFS.operationErrno(err, syscall.EACCES, syscall.EINVAL))
 	}
 	dstExists := err == nil && dstAttr != nil
 
@@ -955,14 +978,14 @@ func libfuse2_rename(src *C.char, dst *C.char) C.int {
 
 	if srcAttr.IsDir() {
 		// ENOTEMPTY
-		if dstExists && !fuseFS.NextComponent().IsDirEmpty(internal.IsDirEmptyOptions{Name: dstPath}) {
+		if !fuseFS.fileREST && dstExists && !fuseFS.NextComponent().IsDirEmpty(internal.IsDirEmptyOptions{Name: dstPath}) {
 			return -C.ENOTEMPTY
 		}
 
 		err = fuseFS.NextComponent().RenameDir(internal.RenameDirOptions{Src: srcPath, Dst: dstPath})
 		if err != nil {
 			log.Err("Libfuse::libfuse2_rename : error renaming directory %s -> %s [%s]", srcPath, dstPath, err.Error())
-			return -C.int(errnoOf(err, syscall.ENAMETOOLONG))
+			return -C.int(fuseFS.operationErrno(err, syscall.ENAMETOOLONG))
 		}
 
 		libfuseStatsCollector.PushEvents(renameDir, srcPath, map[string]any{source: srcPath, dest: dstPath})
@@ -976,7 +999,7 @@ func libfuse2_rename(src *C.char, dst *C.char) C.int {
 		})
 		if err != nil {
 			log.Err("Libfuse::libfuse2_rename : error renaming file %s -> %s [%s]", srcPath, dstPath, err.Error())
-			return -C.EIO
+			return -C.int(fuseFS.operationErrno(err))
 		}
 
 		libfuseStatsCollector.PushEvents(renameFile, srcPath, map[string]any{source: srcPath, dest: dstPath})
@@ -1034,7 +1057,7 @@ func libfuse_readlink(path *C.char, buf *C.char, size C.size_t) C.int {
 	attr, err := fuseFS.NextComponent().GetAttr(internal.GetAttrOptions{Name: name})
 	if err != nil {
 		log.Err("Libfuse::libfuse2_readlink : error getting attributes of link file %s [%s]", name, err.Error())
-		return -C.int(errnoOf(err, syscall.ENOENT))
+		return -C.int(fuseFS.operationErrno(err, syscall.ENOENT))
 	}
 	if attr == nil {
 		log.Err("Libfuse::libfuse2_readlink : no attributes returned for link file %s", name)
@@ -1050,7 +1073,7 @@ func libfuse_readlink(path *C.char, buf *C.char, size C.size_t) C.int {
 	targetPath, err := fuseFS.NextComponent().ReadLink(internal.ReadLinkOptions{Name: name, Size: attr.Size})
 	if err != nil {
 		log.Err("Libfuse::libfuse2_readlink : error reading link file %s [%s]", name, err.Error())
-		return -C.int(errnoOf(err, syscall.ENOENT))
+		return -C.int(fuseFS.operationErrno(err, syscall.ENOENT))
 	}
 
 	// Do not trust the next component to have honoured Size.
@@ -1116,7 +1139,7 @@ func libfuse2_chmod(path *C.char, mode C.mode_t) C.int {
 		})
 	if err != nil {
 		log.Err("Libfuse::libfuse2_chmod : error in chmod of %s [%s]", name, err.Error())
-		return -C.int(errnoOf(err, syscall.ENOENT, syscall.EACCES))
+		return -C.int(fuseFS.operationErrno(err, syscall.ENOENT, syscall.EACCES))
 	}
 
 	libfuseStatsCollector.PushEvents(chmod, name, map[string]any{md: fs.FileMode(mode)})
