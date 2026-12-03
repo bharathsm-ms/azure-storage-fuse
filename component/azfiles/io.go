@@ -11,10 +11,15 @@ import (
 	"fmt"
 	"io"
 	"path"
+	"slices"
+	"strconv"
+	"sync"
 	"syscall"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/streaming"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/directory"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/file"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/fileerror"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/lease"
@@ -23,10 +28,12 @@ import (
 )
 
 type openedFile struct {
-	client *file.Client
-	lease  *lease.FileClient
-	id     string
-	flags  int
+	byID    func() (*file.Client, error)
+	client  *file.Client
+	lease   *lease.FileClient
+	id      string
+	binding string // current namespace URL as observed by this mount; protected by openMu
+	flags   int
 }
 
 func conditions(l *lease.FileClient) *file.LeaseAccessConditions {
@@ -86,18 +93,20 @@ func (s *openedFile) size(l *lease.FileClient) (int64, error) {
 	return *p.ContentLength, nil
 }
 
-func (b *backend) open(name string, flags int, l *lease.FileClient) (h *handlemap.Handle, err error) {
-	s := &openedFile{client: b.file(name), flags: flags, lease: l}
+func (b *backend) open(name string, flags int, l *lease.FileClient, expectedID string) (h *handlemap.Handle, err error) {
+	b.namespaceMu.RLock()
+	defer b.namespaceMu.RUnlock()
+	s := &openedFile{client: b.file(name), flags: flags, lease: l, id: expectedID}
 	defer func() {
 		if err != nil && s.lease != nil {
 			err = errors.Join(err, b.release(s.lease))
 		}
 	}()
 	writable := flags&syscall.O_ACCMODE != syscall.O_RDONLY
-	if b.shared && flags&syscall.O_APPEND != 0 {
+	if b.writeMode != exclusive && flags&syscall.O_APPEND != 0 {
 		return nil, syscall.EOPNOTSUPP
 	}
-	if writable && !b.shared && s.lease == nil {
+	if writable && b.writeMode == exclusive && s.lease == nil {
 		s.lease, err = b.acquire(s.client)
 		if err != nil {
 			return nil, err
@@ -107,6 +116,12 @@ func (b *backend) open(name string, flags int, l *lease.FileClient) (h *handlema
 	if err != nil {
 		return nil, err
 	}
+	s.byID = sync.OnceValues(func() (*file.Client, error) {
+		if _, e := inode(s.id); e != nil {
+			return nil, e
+		}
+		return b.fileByID(s.id)
+	})
 	h = handlemap.NewHandle(name)
 	h.Size = size
 	h.SetValue(compName, s)
@@ -115,13 +130,14 @@ func (b *backend) open(name string, flags int, l *lease.FileClient) (h *handlema
 			return nil, err
 		}
 	}
-	if (b.shared || !writable) && s.lease != nil {
+	if (b.writeMode != exclusive || !writable) && s.lease != nil {
 		err = b.release(s.lease)
 		s.lease = nil
 		if err != nil {
 			return nil, err
 		}
 	}
+	b.trackOpen(s, 1)
 	return h, nil
 }
 
@@ -129,21 +145,79 @@ func (b *backend) OpenFile(o internal.OpenFileOptions) (*handlemap.Handle, error
 	if !validName(o.Name) {
 		return nil, syscall.EINVAL
 	}
-	return b.open(o.Name, o.Flags, nil)
+	return b.open(o.Name, o.Flags, nil, "")
 }
 
-func (b *backend) CreateFile(o internal.CreateFileOptions) (h *handlemap.Handle, err error) {
+var errOpenWinner = fmt.Errorf("destination won create race: %w", syscall.EEXIST)
+
+func (b *backend) CreateFile(o internal.CreateFileOptions) (*handlemap.Handle, error) {
+	h, err := b.create(o, nil)
+	// Only the no-replace rename colliding, with *successful* staging cleanup,
+	// permits this retry. A joined cleanup error must reach the caller.
+	if err != errOpenWinner {
+		return h, err
+	}
+	a, err := b.GetAttr(internal.GetAttrOptions{Name: o.Name})
+	if err != nil {
+		return nil, err
+	}
+	if a.IsDir() {
+		return nil, syscall.EISDIR
+	}
+	if a.IsSymlink() {
+		if o.Flags&syscall.O_NOFOLLOW != 0 {
+			return nil, syscall.ELOOP
+		}
+		return nil, syscall.EAGAIN // retry pathname resolution in the kernel
+	}
+	// The kernel checked the parent for creation, not the winner for open.
+	if b.ids != nil && !allowsOpen(a, o) {
+		return nil, syscall.EACCES
+	}
+	return b.open(o.Name, o.Flags, nil, strconv.FormatUint(a.Inode, 10))
+}
+
+func allowsOpen(a *internal.ObjAttr, o internal.CreateFileOptions) bool {
+	if o.Owner == nil || a.Owner == nil {
+		return false
+	}
+	bits := a.Mode
+	if o.Owner.UID == a.Owner.UID {
+		bits >>= 6
+	} else if o.Owner.GID == a.Owner.GID || slices.Contains(o.Groups, a.Owner.GID) {
+		bits >>= 3
+	}
+	read := o.Flags&syscall.O_ACCMODE != syscall.O_WRONLY
+	write := o.Flags&syscall.O_ACCMODE != syscall.O_RDONLY || o.Flags&syscall.O_TRUNC != 0
+	return (!read || bits&4 != 0) && (!write || bits&2 != 0)
+}
+
+func (b *backend) create(o internal.CreateFileOptions, marker []byte) (h *handlemap.Handle, err error) {
 	if !validName(o.Name) {
 		return nil, syscall.EINVAL
 	}
-	if b.shared && o.Flags&syscall.O_APPEND != 0 {
+	if b.writeMode != exclusive && o.Flags&syscall.O_APPEND != 0 {
 		return nil, syscall.EOPNOTSUPP
 	}
 	ctx := context.Background()
 	// Create File replaces existing data. Reserve a fresh directory, then publish
 	// its leased file with a single server-side, no-replace rename.
+	var stageOpts *directory.CreateOptions
+	var fileOpts *file.CreateOptions
+	if b.ids != nil {
+		acl, err := b.creationACL(o.Owner, o.Mode, false)
+		if err != nil {
+			return nil, err
+		}
+		private, err := b.creationACL(o.Owner, 0700, true)
+		if err != nil {
+			return nil, err
+		}
+		stageOpts = &directory.CreateOptions{FilePermissions: private, FilePropertySemantics: to.Ptr(directory.FilePropertySemanticsRestore)}
+		fileOpts = &file.CreateOptions{Permissions: acl, FilePropertySemantics: to.Ptr(file.FilePropertySemanticsRestore)}
+	}
 	tmp := b.dir(path.Join(path.Dir(o.Name), ".filefuse-"+rand.Text()))
-	if _, err = tmp.Create(ctx, nil); err != nil {
+	if _, err = tmp.Create(ctx, stageOpts); err != nil {
 		return nil, serviceError(err)
 	}
 	defer func() {
@@ -157,19 +231,28 @@ func (b *backend) CreateFile(o internal.CreateFileOptions) (h *handlemap.Handle,
 		}
 	}()
 	f := tmp.NewFileClient("new")
-	if _, err = f.Create(ctx, 0, nil); err != nil {
+	if _, err = f.Create(ctx, int64(len(marker)), fileOpts); err != nil {
 		return nil, serviceError(err)
 	}
 	l, err := b.acquire(f)
 	if err != nil {
-		return nil, err
+		_, cleanup := f.Delete(ctx, nil)
+		return nil, errors.Join(err, serviceError(cleanup))
 	}
 	dstLease, err := lease.NewFileClient(b.file(o.Name), &lease.FileClientOptions{LeaseID: l.LeaseID()})
+	if err == nil && marker != nil {
+		_, err = f.UploadRange(ctx, 0, streaming.NopCloser(bytes.NewReader(marker)), &file.UploadRangeOptions{LeaseAccessConditions: conditions(l)})
+	}
+	renameAttempted := err == nil
 	if err == nil {
-		_, err = f.Rename(ctx, o.Name, &file.RenameOptions{SourceLeaseAccessConditions: &file.SourceLeaseAccessConditions{SourceLeaseID: l.LeaseID()}})
+		rename := &file.RenameOptions{SourceLeaseAccessConditions: &file.SourceLeaseAccessConditions{SourceLeaseID: l.LeaseID()}}
+		if fileOpts != nil {
+			rename.Permissions = fileOpts.Permissions
+		}
+		_, err = f.Rename(ctx, o.Name, rename)
 	}
 	if err != nil {
-		if dstLease != nil && ambiguous(err) {
+		if renameAttempted && ambiguous(err) {
 			// Rename may already have published the file. Only release our
 			// own lease at the destination; never delete the destination.
 			b.leases.Store(dstLease, b.file(o.Name).URL())
@@ -178,13 +261,19 @@ func (b *backend) CreateFile(o internal.CreateFileOptions) (h *handlemap.Handle,
 		_, cleanup := f.Delete(ctx, &file.DeleteOptions{LeaseAccessConditions: conditions(l)})
 		if cleanup == nil || fileerror.HasCode(cleanup, fileerror.ResourceNotFound) {
 			b.leases.Delete(l)
+			if renameAttempted && marker == nil && o.Flags&(syscall.O_CREAT|syscall.O_EXCL) == syscall.O_CREAT && errors.Is(serviceError(err), syscall.EEXIST) {
+				return nil, errOpenWinner
+			}
 			return nil, serviceError(err)
 		}
 		return nil, errors.Join(serviceError(err), serviceError(cleanup))
 	}
 	b.leases.Store(dstLease, b.file(o.Name).URL())
 	b.leases.Delete(l)
-	return b.open(o.Name, o.Flags, dstLease)
+	if marker != nil {
+		return nil, b.release(dstLease)
+	}
+	return b.open(o.Name, o.Flags, dstLease, "")
 }
 
 func state(h *handlemap.Handle) (*openedFile, error) {
@@ -208,6 +297,7 @@ func (b *backend) ReleaseFile(o internal.ReleaseFileOptions) error {
 		return err
 	}
 	h.RemoveValue(compName)
+	b.trackOpen(s, -1)
 	return b.release(s.lease)
 }
 
@@ -298,20 +388,15 @@ func (b *backend) WriteFile(o *internal.WriteFileOptions) (int, error) {
 		return 0, nil
 	}
 	offset := o.Offset
-	size, err := s.size(s.lease)
-	if err != nil {
-		return 0, err
+	maxOffset := file.MaxFileSize - int64(len(o.Data))
+	if s.flags&syscall.O_APPEND == 0 {
+		if offset < 0 {
+			return 0, syscall.EINVAL
+		}
+		if offset > maxOffset {
+			return 0, syscall.EFBIG
+		}
 	}
-	if s.flags&syscall.O_APPEND != 0 {
-		offset = size
-	}
-	if offset < 0 {
-		return 0, syscall.EINVAL
-	}
-	if offset > file.MaxFileSize-int64(len(o.Data)) {
-		return 0, syscall.EFBIG
-	}
-	end := offset + int64(len(o.Data))
 	n := 0
 	write := func(l *lease.FileClient) error {
 		for n < len(o.Data) {
@@ -324,17 +409,29 @@ func (b *backend) WriteFile(o *internal.WriteFileOptions) (int, error) {
 		}
 		return nil
 	}
-	if end <= size {
-		err = write(s.lease)
-		return n, err
+	if b.writeMode == sharedRange {
+		size, err := s.size(nil)
+		if err != nil {
+			return 0, err
+		}
+		if offset+int64(len(o.Data)) <= size {
+			err = write(nil)
+			return n, err
+		}
 	}
 	err = b.withWriter(s, func(l *lease.FileClient) error {
-		// In shared-range mode, someone may have grown the file while we
-		// acquired the lease. Never shrink it back to a stale size.
+		// Check identity and size under the same lease used by resize and every range.
 		current, e := s.size(l)
 		if e != nil {
 			return e
 		}
+		if s.flags&syscall.O_APPEND != 0 {
+			offset = current
+			if offset > maxOffset {
+				return syscall.EFBIG
+			}
+		}
+		end := offset + int64(len(o.Data))
 		if end > current {
 			if e = resize(s.client, end, l); e != nil {
 				return e
@@ -366,6 +463,13 @@ func (b *backend) TruncateFile(o internal.TruncateFileOptions) error {
 			return syscall.EINVAL
 		}
 		s = &openedFile{client: b.file(o.Name)}
+		if _, err := s.size(nil); err != nil {
+			return err
+		}
+		if b.ambiguousPath(s.client.URL(), s.id) {
+			return syscall.ESTALE
+		}
+		s.lease = b.localLease(s.client.URL())
 	}
 	return b.withWriter(s, func(l *lease.FileClient) error {
 		if _, err := s.size(l); err != nil {
