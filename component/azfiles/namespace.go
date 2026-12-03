@@ -37,13 +37,24 @@ func attr(name string, dir bool, size int64, modified, created, changed *time.Ti
 
 func (b *backend) GetAttr(o internal.GetAttrOptions) (*internal.ObjAttr, error) {
 	ctx := context.Background()
+	withOwner := func(a *internal.ObjAttr, key *string) (*internal.ObjAttr, error) {
+		if b.ids != nil {
+			owner, mode, err := b.getPermission(key, a.IsDir())
+			if err != nil {
+				return nil, err
+			}
+			a.Owner, a.Mode = owner, mode
+			a.Flags.Clear(internal.PropFlagModeDefault)
+		}
+		return a, nil
+	}
 	if o.Name != "" {
 		if !validName(o.Name) {
 			return nil, syscall.EINVAL
 		}
 		p, err := b.file(o.Name).GetProperties(ctx, nil)
 		if err == nil {
-			return attr(o.Name, strings.Contains(val(p.FileAttributes), "Directory"), val(p.ContentLength), p.FileLastWriteTime, p.FileCreationTime, p.FileChangeTime), nil
+			return withOwner(attr(o.Name, strings.Contains(val(p.FileAttributes), "Directory"), val(p.ContentLength), p.FileLastWriteTime, p.FileCreationTime, p.FileChangeTime), p.FilePermissionKey)
 		}
 		if !fileerror.HasCode(err, fileerror.ResourceTypeMismatch, fileerror.ResourceNotFound) {
 			return nil, serviceError(err)
@@ -53,7 +64,7 @@ func (b *backend) GetAttr(o internal.GetAttrOptions) (*internal.ObjAttr, error) 
 	if err != nil {
 		return nil, serviceError(err)
 	}
-	return attr(o.Name, true, 0, p.FileLastWriteTime, p.FileCreationTime, p.FileChangeTime), nil
+	return withOwner(attr(o.Name, true, 0, p.FileLastWriteTime, p.FileCreationTime, p.FileChangeTime), p.FilePermissionKey)
 }
 
 func (b *backend) StreamDir(o internal.StreamDirOptions) ([]*internal.ObjAttr, string, error) {
@@ -119,7 +130,15 @@ func (b *backend) CreateDir(o internal.CreateDirOptions) error {
 	if !validName(o.Name) {
 		return syscall.EINVAL
 	}
-	_, err := b.dir(o.Name).Create(context.Background(), nil)
+	var opts *directory.CreateOptions
+	if b.ids != nil {
+		acl, err := b.creationACL(o.Owner, o.Mode, true)
+		if err != nil {
+			return err
+		}
+		opts = &directory.CreateOptions{FilePermissions: acl, FilePropertySemantics: to.Ptr(directory.FilePropertySemanticsRestore)}
+	}
+	_, err := b.dir(o.Name).Create(context.Background(), opts)
 	return serviceError(err)
 }
 

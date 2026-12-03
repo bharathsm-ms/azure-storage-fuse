@@ -110,6 +110,7 @@ type Component interface {
 	// SetAttr is implemented by the following functions in libfuse High level API.
 	Chmod(ChmodOptions) error
 	Chown(ChownOptions) error
+	SetMtime(SetMtimeOptions) error
 	TruncateFile(TruncateFileOptions) error
 
 	GetFileBlockOffsets(options GetFileBlockOffsetsOptions) (*common.BlockOffsetList, error)

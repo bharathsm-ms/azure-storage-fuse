@@ -29,19 +29,24 @@ import (
 const compName = "azfiles"
 
 type options struct {
-	Account   string `config:"account-name" yaml:"account-name"`
-	Share     string `config:"share" yaml:"share"`
-	WriteMode string `config:"write-mode" yaml:"write-mode"`
+	Account   string            `config:"account-name" yaml:"account-name"`
+	Share     string            `config:"share" yaml:"share"`
+	WriteMode string            `config:"write-mode" yaml:"write-mode"`
+	Users     map[string]string `config:"uid-map" yaml:"uid-map,omitempty"`
+	Groups    map[string]string `config:"gid-map" yaml:"gid-map,omitempty"`
 }
 
 type backend struct {
 	internal.BaseComponent
-	ids    *sidMap
-	root   *directory.Client
-	share  *share.Client
-	quota  uint64 // bytes
-	shared bool
-	leases sync.Map // *lease.FileClient -> path, including failed releases to retry at unmount
+	root         *directory.Client
+	share        *share.Client
+	quota        uint64 // bytes
+	shared       bool
+	ids          *sidMap
+	propertiesMu sync.Mutex
+	openMu       sync.Mutex
+	openIDs      map[string]map[string]int
+	leases       sync.Map // *lease.FileClient -> path, including failed releases to retry at unmount
 }
 
 var accountName = regexp.MustCompile(`^[a-z0-9]{3,24}$`)
@@ -60,7 +65,7 @@ func (b *backend) Priority() internal.ComponentPriority {
 }
 
 func (b *backend) GenConfig() string {
-	return "\nazfiles:\n  account-name: <storage-account>\n  share: <file-share>\n  write-mode: exclusive\n"
+	return "\nazfiles:\n  account-name: <storage-account>\n  share: <file-share>\n  write-mode: exclusive\n  # Optional: configure both uid-map and gid-map for a share with managed ACLs.\n"
 }
 
 func (b *backend) Configure(_ bool) error {
@@ -79,6 +84,11 @@ func (b *backend) Configure(_ bool) error {
 	default:
 		return errors.New("azfiles: write-mode must be exclusive or shared-range")
 	}
+	ids, err := newSIDMap(o.Users, o.Groups)
+	if err != nil {
+		return fmt.Errorf("azfiles: %w", err)
+	}
+	b.ids = ids
 	key := os.Getenv("AZURE_STORAGE_KEY")
 	if key == "" {
 		return errors.New("azfiles: AZURE_STORAGE_KEY is required")
@@ -104,8 +114,13 @@ func (b *backend) Configure(_ bool) error {
 	}
 	b.root = client.NewRootDirectoryClient()
 	b.share = client
+	if b.ids != nil {
+		if _, err := b.GetAttr(internal.GetAttrOptions{}); err != nil {
+			return fmt.Errorf("azfiles: mapped permissions require a readable, representable share root ACL: %w", err)
+		}
+	}
 	b.quota = uint64(val(props.Quota)) << 30
-	log.Crit("AzFiles::Configure : account %s, share %s, shared-range %t", o.Account, o.Share, b.shared)
+	log.Crit("AzFiles::Configure : account %s, share %s, shared-range %t, mapped permissions %t", o.Account, o.Share, b.shared, b.ids != nil)
 	return nil
 }
 
@@ -168,8 +183,7 @@ func (b *backend) file(name string) *file.Client {
 	return b.dir(path.Dir(name)).NewFileClient(path.Base(name))
 }
 
-func (b *backend) Chmod(internal.ChmodOptions) error                 { return syscall.EOPNOTSUPP }
-func (b *backend) Chown(internal.ChownOptions) error                 { return syscall.EOPNOTSUPP }
+func (b *backend) MappedPermissions() bool                           { return b.ids != nil }
 func (b *backend) CreateLink(internal.CreateLinkOptions) error       { return syscall.EOPNOTSUPP }
 func (b *backend) ReadLink(internal.ReadLinkOptions) (string, error) { return "", syscall.EOPNOTSUPP }
 func (b *backend) StatFs() (*syscall.Statfs_t, bool, error) {

@@ -263,6 +263,13 @@ func (base *BaseComponent) Chmod(options ChmodOptions) error {
 	return nil
 }
 
+func (base *BaseComponent) SetMtime(options SetMtimeOptions) error {
+	if base.next != nil {
+		return base.next.SetMtime(options)
+	}
+	return syscall.EOPNOTSUPP
+}
+
 func (base *BaseComponent) Chown(options ChownOptions) error {
 	if base.next != nil {
 		return base.next.Chown(options)

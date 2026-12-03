@@ -4,6 +4,7 @@
 package azfiles
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -12,6 +13,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/file"
 	"github.com/Azure/azure-storage-fuse/v2/internal"
 )
 
@@ -183,4 +185,23 @@ func (m *sidMap) decode(s string, dir bool) (*internal.Ownership, fs.FileMode, e
 		return nil, 0, syscall.EOPNOTSUPP
 	}
 	return &internal.Ownership{UID: uid, GID: gid}, mode, nil
+}
+
+func (b *backend) getPermission(key *string, dir bool) (*internal.Ownership, fs.FileMode, error) {
+	if key == nil || *key == "" {
+		return nil, 0, errors.New("FileREST missing permission key")
+	}
+	p, err := b.share.GetPermission(context.Background(), *key, nil)
+	if err != nil {
+		return nil, 0, serviceError(err)
+	}
+	return b.ids.decode(val(p.Permission), dir)
+}
+
+func (b *backend) creationACL(owner *internal.Ownership, mode fs.FileMode, dir bool) (*file.Permissions, error) {
+	sddl, err := b.ids.encode(owner, mode, dir)
+	if err != nil {
+		return nil, err
+	}
+	return &file.Permissions{Permission: &sddl}, nil
 }

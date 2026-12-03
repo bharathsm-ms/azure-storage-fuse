@@ -15,6 +15,8 @@ import (
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore"
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/streaming"
+	"github.com/Azure/azure-sdk-for-go/sdk/azcore/to"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/directory"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/file"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/fileerror"
 	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/lease"
@@ -122,6 +124,7 @@ func (b *backend) open(name string, flags int, l *lease.FileClient) (h *handlema
 			return nil, err
 		}
 	}
+	b.trackOpen(s, 1)
 	return h, nil
 }
 
@@ -142,8 +145,22 @@ func (b *backend) CreateFile(o internal.CreateFileOptions) (h *handlemap.Handle,
 	ctx := context.Background()
 	// Create File replaces existing data. Reserve a fresh directory, then publish
 	// its leased file with a single server-side, no-replace rename.
+	var stageOpts *directory.CreateOptions
+	var fileOpts *file.CreateOptions
+	if b.ids != nil {
+		acl, err := b.creationACL(o.Owner, o.Mode, false)
+		if err != nil {
+			return nil, err
+		}
+		private, err := b.creationACL(o.Owner, 0700, true)
+		if err != nil {
+			return nil, err
+		}
+		stageOpts = &directory.CreateOptions{FilePermissions: private, FilePropertySemantics: to.Ptr(directory.FilePropertySemanticsRestore)}
+		fileOpts = &file.CreateOptions{Permissions: acl, FilePropertySemantics: to.Ptr(file.FilePropertySemanticsRestore)}
+	}
 	tmp := b.dir(path.Join(path.Dir(o.Name), ".filefuse-"+rand.Text()))
-	if _, err = tmp.Create(ctx, nil); err != nil {
+	if _, err = tmp.Create(ctx, stageOpts); err != nil {
 		return nil, serviceError(err)
 	}
 	defer func() {
@@ -157,7 +174,7 @@ func (b *backend) CreateFile(o internal.CreateFileOptions) (h *handlemap.Handle,
 		}
 	}()
 	f := tmp.NewFileClient("new")
-	if _, err = f.Create(ctx, 0, nil); err != nil {
+	if _, err = f.Create(ctx, 0, fileOpts); err != nil {
 		return nil, serviceError(err)
 	}
 	l, err := b.acquire(f)
@@ -166,7 +183,11 @@ func (b *backend) CreateFile(o internal.CreateFileOptions) (h *handlemap.Handle,
 	}
 	dstLease, err := lease.NewFileClient(b.file(o.Name), &lease.FileClientOptions{LeaseID: l.LeaseID()})
 	if err == nil {
-		_, err = f.Rename(ctx, o.Name, &file.RenameOptions{SourceLeaseAccessConditions: &file.SourceLeaseAccessConditions{SourceLeaseID: l.LeaseID()}})
+		rename := &file.RenameOptions{SourceLeaseAccessConditions: &file.SourceLeaseAccessConditions{SourceLeaseID: l.LeaseID()}}
+		if fileOpts != nil {
+			rename.Permissions = fileOpts.Permissions
+		}
+		_, err = f.Rename(ctx, o.Name, rename)
 	}
 	if err != nil {
 		if dstLease != nil && ambiguous(err) {
@@ -208,6 +229,7 @@ func (b *backend) ReleaseFile(o internal.ReleaseFileOptions) error {
 		return err
 	}
 	h.RemoveValue(compName)
+	b.trackOpen(s, -1)
 	return b.release(s.lease)
 }
 

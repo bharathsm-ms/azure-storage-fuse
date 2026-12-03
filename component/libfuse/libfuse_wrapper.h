@@ -118,11 +118,10 @@ static void filerest_callbacks(fuse_operations_t *opt)
 {
 #ifdef __FUSE2__
     opt->ftruncate = (int (*)(const char *, off_t, fuse_file_info_t *))libfuse2_ftruncate;
+    opt->flag_utime_omit_ok = 1;
 #endif
     opt->lock = filerest_lock;
     opt->flock = filerest_flock;
-    opt->chown = NULL;
-    opt->utimens = NULL;
     opt->symlink = NULL;
     opt->readlink = NULL;
 }
@@ -177,12 +176,16 @@ static int get_root_properties(stat_t *stbuf)
 
 #define FUSE_DOT_ENTRY_COUNT 2
 
-static int fill_dir_entry(fuse_fill_dir_t filler, void *buf, char *name, stat_t *stbuf, off_t off)
+static int fill_dir_entry(fuse_fill_dir_t filler, void *buf, char *name, stat_t *stbuf, off_t off
+#ifndef __FUSE2__
+    , bool full_attrs
+#endif
+)
 {
     return filler(buf, name, stbuf, off
     #ifndef __FUSE2__
         /* The first two cookies represent "." and "..": only their directory type is known. */
-        ,(fuse_fill_dir_flags_t)(off > FUSE_DOT_ENTRY_COUNT ? fill_dir_plus : 0)
+        ,(fuse_fill_dir_flags_t)(full_attrs && off > FUSE_DOT_ENTRY_COUNT ? fill_dir_plus : 0)
     #endif
     );
 }

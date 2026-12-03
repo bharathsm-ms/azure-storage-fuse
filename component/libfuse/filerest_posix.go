@@ -1,0 +1,114 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+package libfuse
+
+// #include "libfuse_wrapper.h"
+import "C"
+
+import (
+	"io/fs"
+	"syscall"
+	"time"
+	"unsafe"
+
+	"github.com/Azure/azure-storage-fuse/v2/common"
+	"github.com/Azure/azure-storage-fuse/v2/internal"
+	"github.com/Azure/azure-storage-fuse/v2/internal/handlemap"
+)
+
+func creationIdentity(mode C.mode_t) (fs.FileMode, *internal.Ownership) {
+	if !fuseFS.mappedPermissions {
+		return fs.FileMode(mode), nil
+	}
+	ctx := C.fuse_get_context()
+	return fs.FileMode(uint32(mode) & 07777 &^ uint32(ctx.umask)), &internal.Ownership{UID: uint32(ctx.uid), GID: uint32(ctx.gid)}
+}
+
+func setStatOwnershipAndTimes(attr *internal.ObjAttr, st *C.stat_t) {
+	if attr.Owner != nil {
+		st.st_uid, st.st_gid = C.uid_t(attr.Owner.UID), C.gid_t(attr.Owner.GID)
+	}
+	st.st_atim.tv_nsec = C.long(attr.Atime.Nanosecond())
+	st.st_mtim.tv_nsec = C.long(attr.Mtime.Nanosecond())
+	st.st_ctim.tv_nsec = C.long(attr.Ctime.Nanosecond())
+}
+
+func metadataHandle(fi *C.fuse_file_info_t) (*handlemap.Handle, error) {
+	if fi == nil {
+		return nil, nil
+	}
+	if _, _, ok := loadDirHandle(fi); ok {
+		// Directory handles have no persistent remote identity.
+		return nil, syscall.EOPNOTSUPP
+	}
+	_, h, ok := loadFileHandle(fi)
+	if !ok {
+		return nil, syscall.EBADF
+	}
+	return h, nil
+}
+
+func fileRESTChown(name string, uid, gid uint32, fi *C.fuse_file_info_t) C.int {
+	if !fuseFS.mappedPermissions {
+		return -C.EOPNOTSUPP
+	}
+	if !common.IsValidObjectName(name) {
+		return -C.EINVAL
+	}
+	h, err := metadataHandle(fi)
+	if err == nil {
+		id := func(v uint32) int {
+			if v == ^uint32(0) {
+				return -1
+			}
+			return int(v)
+		}
+		err = fuseFS.NextComponent().Chown(internal.ChownOptions{Name: name, Owner: id(uid), Group: id(gid), Handle: h})
+	}
+	if err != nil {
+		return -C.int(fuseFS.operationErrno(err))
+	}
+	return 0
+}
+
+func fileRESTUtimens(name string, tv *C.timespec_t, fi *C.fuse_file_info_t) C.int {
+	if !common.IsValidObjectName(name) {
+		return -C.EINVAL
+	}
+	// A null array means set both times to now. Reject any atime update
+	// before issuing a REST request, including in a combined timestamp change.
+	if tv == nil {
+		return -C.EOPNOTSUPP
+	}
+	ts := unsafe.Slice(tv, 2)
+	if ts[0].tv_nsec != C.UTIME_OMIT {
+		return -C.EOPNOTSUPP
+	}
+	var mt time.Time
+	switch ns := ts[1].tv_nsec; ns {
+	case C.UTIME_OMIT:
+		return 0
+	case C.UTIME_NOW:
+		mt = time.Now()
+	default:
+		if ns < 0 || ns >= 1e9 {
+			return -C.EINVAL
+		}
+		mt = time.Unix(int64(ts[1].tv_sec), int64(ns))
+	}
+	if !fuseFS.mappedPermissions {
+		uid := uint32(C.fuse_get_context().uid)
+		if uid != 0 && uid != fuseFS.ownerUID {
+			return -C.EPERM
+		}
+	}
+	h, err := metadataHandle(fi)
+	if err == nil {
+		err = fuseFS.NextComponent().SetMtime(internal.SetMtimeOptions{Name: name, Handle: h, Mtime: mt})
+	}
+	if err != nil {
+		return -C.int(fuseFS.operationErrno(err))
+	}
+	return 0
+}

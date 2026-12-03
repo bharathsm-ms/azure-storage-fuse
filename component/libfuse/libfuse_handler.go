@@ -169,6 +169,9 @@ func populateFuseArgs(opts *C.fuse_options_t, args *C.fuse_args_t) C.int {
 	if opts.readonly {
 		options += ",ro"
 	}
+	if fuseFS.mappedPermissions {
+		options += ",default_permissions"
+	}
 
 	if opts.umask != 0 {
 		options += fmt.Sprintf(",umask=%04d", opts.umask)
@@ -272,7 +275,10 @@ func libfuse_init(conn *C.fuse_conn_info_t, cfg *C.fuse_config_t) (res unsafe.Po
 
 	// Enable read-dir plus where attributes of each file are returned back
 	// in the list call itself and fuse does not need to fire getAttr after list
-	if (conn.capable & C.FUSE_CAP_READDIRPLUS) != 0 {
+	if fuseFS.mappedPermissions {
+		// Listing entries carry names and types, not authoritative per-file ACLs.
+		conn.want &^= C.FUSE_CAP_READDIRPLUS | C.FUSE_CAP_READDIRPLUS_AUTO
+	} else if (conn.capable & C.FUSE_CAP_READDIRPLUS) != 0 {
 		log.Info("Libfuse::libfuse_init : Enable Capability : FUSE_CAP_READDIRPLUS")
 		conn.want |= C.FUSE_CAP_READDIRPLUS
 	}
@@ -384,6 +390,9 @@ func (lf *Libfuse) fillStat(attr *internal.ObjAttr, stbuf *C.stat_t) {
 
 	stbuf.st_mtim.tv_sec = C.int64_t(attr.Mtime.Unix())
 	stbuf.st_mtim.tv_nsec = 0
+	if lf.fileREST {
+		setStatOwnershipAndTimes(attr, stbuf)
+	}
 }
 
 // File System Operations
@@ -400,7 +409,7 @@ func libfuse_getattr(path *C.char, stbuf *C.stat_t, fi *C.fuse_file_info_t) C.in
 	// log.Trace("Libfuse::libfuse_getattr : %s", name)
 
 	// Return the default configuration for the root
-	if name == "" {
+	if name == "" && !fuseFS.fileREST {
 		return C.get_root_properties(stbuf)
 	}
 
@@ -422,6 +431,9 @@ func libfuse_getattr(path *C.char, stbuf *C.stat_t, fi *C.fuse_file_info_t) C.in
 
 	// Populate stat
 	fuseFS.fillStat(attr, stbuf)
+	if name == "" && !fuseFS.mappedPermissions {
+		stbuf.st_mode = C.S_IFDIR | 0777 // Preserve the legacy mount-root mode.
+	}
 	return 0
 }
 
@@ -439,7 +451,8 @@ func libfuse_mkdir(path *C.char, mode C.mode_t) C.int {
 		return -C.EINVAL
 	}
 
-	err := fuseFS.NextComponent().CreateDir(internal.CreateDirOptions{Name: name, Mode: fs.FileMode(mode)})
+	perms, owner := creationIdentity(mode)
+	err := fuseFS.NextComponent().CreateDir(internal.CreateDirOptions{Name: name, Mode: perms, Owner: owner})
 	if err != nil {
 		log.Err("Libfuse::libfuse_mkdir : Failed to create %s [%s]", name, err.Error())
 		return -C.int(fuseFS.operationErrno(err, syscall.EACCES, syscall.EEXIST, syscall.ENAMETOOLONG))
@@ -566,7 +579,7 @@ func libfuse_readdir(_ *C.char, buf unsafe.Pointer, filler C.fuse_fill_dir_t, of
 
 		// Each entry carries the offset of the entry after it, where the next readdir continues
 		name := C.CString(entry.Name)
-		full := C.fill_dir_entry(filler, buf, name, &stbuf, C.off_t(offset+uint64(i)+1))
+		full := C.fill_dir_entry(filler, buf, name, &stbuf, C.off_t(offset+uint64(i)+1), C.bool(!fuseFS.mappedPermissions))
 		C.free(unsafe.Pointer(name))
 		if full != 0 {
 			break
@@ -689,7 +702,8 @@ func libfuse_create(path *C.char, mode C.mode_t, fi *C.fuse_file_info_t) C.int {
 		return -C.EINVAL
 	}
 
-	opts := internal.CreateFileOptions{Name: name, Mode: fs.FileMode(mode)}
+	perms, owner := creationIdentity(mode)
+	opts := internal.CreateFileOptions{Name: name, Mode: perms, Owner: owner}
 	if fuseFS.fileREST {
 		opts.Flags = int(fi.flags)
 	}
@@ -1261,11 +1275,15 @@ func libfuse_chmod(path *C.char, mode C.mode_t, fi *C.fuse_file_info_t) C.int {
 		return -C.EINVAL
 	}
 
-	err := fuseFS.NextComponent().Chmod(
-		internal.ChmodOptions{
-			Name: name,
-			Mode: fs.FileMode(mode),
-		})
+	opts := internal.ChmodOptions{Name: name, Mode: fs.FileMode(mode)}
+	if fuseFS.mappedPermissions {
+		h, err := metadataHandle(fi)
+		if err != nil {
+			return -C.int(fuseFS.operationErrno(err))
+		}
+		opts.Handle, opts.Mode = h, fs.FileMode(mode&07777)
+	}
+	err := fuseFS.NextComponent().Chmod(opts)
 	if err != nil {
 		log.Err("Libfuse::libfuse_chmod : error in chmod of %s [%s]", name, err.Error())
 		return -C.int(fuseFS.operationErrno(err, syscall.ENOENT, syscall.EACCES))
@@ -1283,6 +1301,9 @@ func libfuse_chmod(path *C.char, mode C.mode_t, fi *C.fuse_file_info_t) C.int {
 func libfuse_chown(path *C.char, uid C.uid_t, gid C.gid_t, fi *C.fuse_file_info_t) C.int {
 	name := trimFusePath(path)
 	log.Trace("Libfuse::libfuse_chown : %s", name)
+	if fuseFS.fileREST {
+		return fileRESTChown(name, uint32(uid), uint32(gid), fi)
+	}
 	// TODO: Implement
 	return 0
 }
@@ -1293,6 +1314,9 @@ func libfuse_chown(path *C.char, uid C.uid_t, gid C.gid_t, fi *C.fuse_file_info_
 func libfuse_utimens(path *C.char, tv *C.timespec_t, fi *C.fuse_file_info_t) C.int {
 	name := trimFusePath(path)
 	log.Trace("Libfuse::libfuse_utimens : %s", name)
+	if fuseFS.fileREST {
+		return fileRESTUtimens(name, tv, fi)
+	}
 	// TODO: is the conversion from [2]timespec to *timespec ok?
 	// TODO: Implement
 	// For now this returns 0 to allow touch to work correctly

@@ -5,13 +5,15 @@ package internal
 
 import (
 	"os"
+	"time"
 
 	"github.com/Azure/azure-storage-fuse/v2/internal/handlemap"
 )
 
 type CreateDirOptions struct {
-	Name string
-	Mode os.FileMode
+	Name  string
+	Mode  os.FileMode
+	Owner *Ownership
 }
 
 type DeleteDirOptions struct {
@@ -51,6 +53,7 @@ type CreateFileOptions struct {
 	Name  string
 	Mode  os.FileMode
 	Flags int
+	Owner *Ownership
 }
 
 type DeleteFileOptions struct {
@@ -157,14 +160,22 @@ type GetAttrOptions struct {
 }
 
 type ChmodOptions struct {
-	Name string
-	Mode os.FileMode
+	Name   string
+	Mode   os.FileMode
+	Handle *handlemap.Handle
 }
 
 type ChownOptions struct {
-	Name  string
-	Owner int
-	Group int
+	Name   string
+	Owner  int
+	Group  int
+	Handle *handlemap.Handle
+}
+
+type SetMtimeOptions struct {
+	Name   string
+	Handle *handlemap.Handle
+	Mtime  time.Time
 }
 
 type StageDataOptions struct {

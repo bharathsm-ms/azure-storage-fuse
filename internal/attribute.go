@@ -49,6 +49,7 @@ type ObjAttr struct {
 	Crtime   time.Time          // creation time
 	Size     int64              // size of the file/directory
 	Mode     os.FileMode        // permissions in 0xxx format
+	Owner    *Ownership         // nil when ownership is synthesized by the mount
 	Flags    common.BitMap64    // flags
 	Path     string             // full path
 	Name     string             // base name of the path

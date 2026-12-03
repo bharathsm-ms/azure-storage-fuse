@@ -34,11 +34,24 @@ Use the pipeline `components: [libfuse, azfiles]`. File and directory creation, 
 | `exclusive` (default) | Each writable open holds a whole-file Azure Files lease until the last close. A competing writer gets `EBUSY`; readers can still read. Append and truncate use the writer's lease. |
 | `shared-range` | Multiple clients can update disjoint ranges of an existing, pre-sized file. Overlapping unlocked writes are not ordered. `O_APPEND` is rejected; growth and truncate need a temporary exclusive lease. Coordinate file size and namespace changes outside the mount. |
 
-This is **not a drop-in replacement for CIFS**. FileREST honors conflicting SMB byte-range locks but cannot take them: `fcntl` locks and `flock` are not distributed locks on this mount. Use native SMB when applications require those locks, durable opens across rename/unlink, SMB ACLs, POSIX ownership/mode changes or links. FileREST addresses files by path; do not rename, unlink or replace open files or their parents. Extending a file and writing its data are separate requests; a failed write can leave a zero-filled extension or a committed prefix. Write completion acknowledges the REST request, not a transaction across writes.
+This is **not a drop-in replacement for CIFS**. FileREST honors conflicting SMB byte-range locks but cannot take them: `fcntl` locks and `flock` are not distributed locks on this mount. Use native SMB when applications require those locks, durable opens across rename/unlink or general Windows ACL support. FileREST addresses files by path; do not rename, unlink or replace open files or their parents. Extending a file and writing its data are separate requests; a failed write can leave a zero-filled extension or a committed prefix. Write completion acknowledges the REST request, not a transaction across writes.
 
 Leases do not expire. After a crash or network failure, confirm the writer is stopped before an administrator **breaks the lease on that specific file** using Azure Files. BlobFuse never breaks another writer's lease. An interrupted create can also leave a `.filefuse-*` staging directory; inspect it before removing it.
 
 To repeat the [multi-writer check](test/scripts/test_azfiles_writers.py), mount the same test share at three distinct paths (one `exclusive`, two `shared-range`) and run `python3 test/scripts/test_azfiles_writers.py /mnt/exclusive /mnt/shared-a /mnt/shared-b`. It creates a unique test directory and removes it afterward.
+
+**Timestamps.** Use `touch -m` on an existing file or directory to set its modification time over FileREST. The service stores 100-nanosecond increments. For `utimensat()`/`futimens()`, specify `UTIME_OMIT` for access time: the SMB FileREST API cannot set `atime`. A combined request fails with `EOPNOTSUPP` without changing `mtime`; reported `atime` is still derived from `mtime`. Do not reuse the path of a still-open file: Linux may send even an fd-based operation without a file handle.
+
+**Optional Unix permissions on SMB.** Without SID maps, the mount continues to report mount-wide permissions: a create mode of `0600` alone is not a privacy boundary. On a dedicated, administratively managed share you can supply both maps under `azfiles` (replace the example SIDs with real domain identities):
+
+```yaml
+  uid-map: {"1000": "S-1-5-21-111-222-333-1001"}
+  gid-map: {"1000": "S-1-5-21-111-222-333-2001"}
+```
+
+In this mode, create and mkdir set a protected Windows DACL in the creation request. `stat`, `chmod` and `chown` use the stored descriptor, not user metadata. Linux checks access with `default_permissions`. Configure consistent ID maps **and group memberships** on every participating host. The projection supports protected allow-only ACLs for owner, mapped group and Everyone, where owner rights include group rights and group rights include Everyone's rights (for example `0600`, `0640`, `0755`). Directory write requires search permission. Special mode bits, inherited ACEs, extra trustees, unmapped owners/groups and richer ACLs are not approximated. Directory ACL changes must be coordinated with other clients: SMB FileREST has no directory lease or conditional ACL update.
+
+Only enable this option after an administrator provisions a compatible **share root**. For example, an SDDL descriptor for a dedicated `0770` root is `O:<user-SID>G:<group-SID>D:P(A;;0x1201ff;;;<user-SID>)(A;;0x1201ff;;;<group-SID>)`. Do not replace an existing business share's ACL to make it mountable. The mount refuses an unrepresentable root; access to unrepresentable children fails closed. Native SMB clients must use their own identities for these ACLs to restrict access. An account-key client is privileged, including a different mount that does not enable these checks.
 
 ## Run BlobFuse in a container
 Container images with BlobFuse are published for x86_64 and arm64 to the GitHub Container Registry and Azure Container Registry. Refer to the [instructions](docker/README.md) to pull, run, or build an image.

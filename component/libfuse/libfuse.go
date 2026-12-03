@@ -45,6 +45,7 @@ type Libfuse struct {
 	lsFlags                 common.BitMap64
 	directIO                bool
 	fileREST                bool
+	mappedPermissions       bool
 	umask                   uint32
 	disableKernelCache      bool
 	maxBackground           uint32 // libfuse max_background: max pending background requests
@@ -128,6 +129,12 @@ func (lf *Libfuse) Start(ctx context.Context) error {
 
 	lf.fileREST = lf.NextComponent() != nil && lf.NextComponent().Name() == "azfiles"
 	if lf.fileREST {
+		if p, ok := lf.NextComponent().(interface{ MappedPermissions() bool }); ok {
+			lf.mappedPermissions = p.MappedPermissions()
+		}
+		if lf.mappedPermissions && lf.umask != 0 {
+			return fmt.Errorf("azfiles: mount-wide umask cannot override mapped permissions")
+		}
 		if lf.extensionPath != "" {
 			return fmt.Errorf("azfiles cannot be combined with a libfuse extension")
 		}

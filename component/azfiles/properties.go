@@ -1,0 +1,186 @@
+// Copyright (c) Microsoft Corporation.
+// Licensed under the MIT License.
+
+package azfiles
+
+import (
+	"context"
+	"errors"
+	"io/fs"
+	"strings"
+	"syscall"
+	"time"
+
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/directory"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/file"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/fileerror"
+	"github.com/Azure/azure-sdk-for-go/sdk/storage/azfile/lease"
+	"github.com/Azure/azure-storage-fuse/v2/internal"
+	"github.com/Azure/azure-storage-fuse/v2/internal/handlemap"
+)
+
+type changePermissions func(*internal.Ownership, fs.FileMode) (*internal.Ownership, fs.FileMode)
+
+// Linux may send even an fd-based setattr without FUSE_FATTR_FH. A path
+// reused while an older descriptor is open is then ambiguous: refuse both
+// forms of setattr instead of modifying the replacement.
+func (b *backend) trackOpen(s *openedFile, delta int) {
+	b.openMu.Lock()
+	defer b.openMu.Unlock()
+	if b.openIDs == nil {
+		b.openIDs = make(map[string]map[string]int)
+	}
+	key := s.client.URL()
+	ids := b.openIDs[key]
+	if ids == nil {
+		ids = make(map[string]int)
+		b.openIDs[key] = ids
+	}
+	ids[s.id] += delta
+	if ids[s.id] == 0 {
+		delete(ids, s.id)
+		if len(ids) == 0 {
+			delete(b.openIDs, key)
+		}
+	}
+}
+
+func (b *backend) ambiguousPath(key, id string) bool {
+	b.openMu.Lock()
+	defer b.openMu.Unlock()
+	ids := b.openIDs[key]
+	return len(ids) > 1 || (len(ids) == 1 && ids[id] == 0)
+}
+
+func (b *backend) permissionUpdate(key *string, dir bool, change changePermissions) (*file.Permissions, error) {
+	if change == nil {
+		return nil, nil
+	}
+	owner, mode, err := b.getPermission(key, dir)
+	if err != nil {
+		return nil, err
+	}
+	owner, mode = change(owner, mode)
+	return b.creationACL(owner, mode, dir)
+}
+
+func (b *backend) Chmod(o internal.ChmodOptions) error {
+	if b.ids == nil {
+		return syscall.EOPNOTSUPP
+	}
+	return b.setProperties(o.Name, o.Handle, nil, func(owner *internal.Ownership, _ fs.FileMode) (*internal.Ownership, fs.FileMode) {
+		return owner, o.Mode
+	})
+}
+
+func (b *backend) Chown(o internal.ChownOptions) error {
+	if b.ids == nil {
+		return syscall.EOPNOTSUPP
+	}
+	return b.setProperties(o.Name, o.Handle, nil, func(owner *internal.Ownership, mode fs.FileMode) (*internal.Ownership, fs.FileMode) {
+		if o.Owner != -1 {
+			owner.UID = uint32(o.Owner)
+		}
+		if o.Group != -1 {
+			owner.GID = uint32(o.Group)
+		}
+		return owner, mode
+	})
+}
+
+func (b *backend) SetMtime(o internal.SetMtimeOptions) error {
+	if year := o.Mtime.UTC().Year(); year < 1601 || year > 9999 {
+		return syscall.EINVAL
+	}
+	return b.setProperties(o.Name, o.Handle, &o.Mtime, nil)
+}
+
+func (b *backend) setProperties(name string, h *handlemap.Handle, mtime *time.Time, change changePermissions) error {
+	if name != "" && !validName(name) {
+		return syscall.EINVAL
+	}
+	b.propertiesMu.Lock()
+	defer b.propertiesMu.Unlock()
+	ctx := context.Background()
+	p := &file.SMBProperties{LastWriteTime: mtime}
+	if h != nil {
+		h.Lock()
+		defer h.Unlock()
+		s, err := state(h)
+		if err != nil {
+			return err
+		}
+		return b.setFileProperties(s, p, change)
+	}
+	if name != "" {
+		f := b.file(name)
+		props, err := f.GetProperties(ctx, nil)
+		if (err == nil || fileerror.HasCode(err, fileerror.ResourceTypeMismatch, fileerror.ResourceNotFound)) && b.ambiguousPath(f.URL(), val(props.ID)) {
+			return syscall.ESTALE
+		}
+		if err == nil && !strings.Contains(val(props.FileAttributes), "Directory") {
+			if val(props.ID) == "" {
+				return errors.New("FileREST missing file ID")
+			}
+			return b.setFileProperties(&openedFile{client: f, id: *props.ID}, p, change)
+		}
+		if err != nil && !fileerror.HasCode(err, fileerror.ResourceTypeMismatch, fileerror.ResourceNotFound) {
+			return serviceError(err)
+		}
+	}
+	d := b.dir(name)
+	var acl *file.Permissions
+	if change != nil {
+		props, err := d.GetProperties(ctx, nil)
+		if err != nil {
+			return serviceError(err)
+		}
+		acl, err = b.permissionUpdate(props.FilePermissionKey, true, change)
+		if err != nil {
+			return err
+		}
+	}
+	_, err := d.SetProperties(ctx, &directory.SetPropertiesOptions{FileSMBProperties: p, FilePermissions: acl})
+	return serviceError(err)
+}
+
+func (b *backend) setFileProperties(s *openedFile, p *file.SMBProperties, change changePermissions) error {
+	// A path-based chmod or touch may target a writer already open on this mount.
+	// Borrow its lease only for a conditional request; never release a borrowed lease.
+	l := s.lease
+	if l == nil {
+		b.leases.Range(func(k, url any) bool {
+			if url == s.client.URL() {
+				l = k.(*lease.FileClient)
+				return false
+			}
+			return true
+		})
+	}
+	update := func(l *lease.FileClient) error {
+		ctx := context.Background()
+		props, err := s.client.GetProperties(ctx, &file.GetPropertiesOptions{LeaseAccessConditions: conditions(l)})
+		if err != nil {
+			return serviceError(err)
+		}
+		if s.id == "" || val(props.ID) != s.id {
+			return syscall.ESTALE
+		}
+		acl, err := b.permissionUpdate(props.FilePermissionKey, false, change)
+		if err != nil {
+			return err
+		}
+		// Set File Properties clears omitted HTTP headers. Copy them under the
+		// same lease; do not send a content length (that would resize the file).
+		_, err = s.client.SetHTTPHeaders(ctx, &file.SetHTTPHeadersOptions{
+			SMBProperties: p, Permissions: acl, LeaseAccessConditions: conditions(l),
+			HTTPHeaders: &file.HTTPHeaders{CacheControl: props.CacheControl, ContentDisposition: props.ContentDisposition,
+				ContentEncoding: props.ContentEncoding, ContentLanguage: props.ContentLanguage, ContentMD5: props.ContentMD5, ContentType: props.ContentType},
+		})
+		return serviceError(err)
+	}
+	if l != nil {
+		return update(l)
+	}
+	return b.withWriter(s, update)
+}
