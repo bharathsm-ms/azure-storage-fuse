@@ -28,6 +28,12 @@ import (
 
 const compName = "azfiles"
 
+const (
+	exclusive     = "exclusive"
+	sharedRange   = "shared-range"
+	leasePerWrite = "lease-per-write"
+)
+
 type options struct {
 	Account    string            `config:"account-name" yaml:"account-name"`
 	Share      string            `config:"share" yaml:"share"`
@@ -43,7 +49,7 @@ type backend struct {
 	share        *share.Client
 	fileByID     func(string) (*file.Client, error)
 	quota        uint64 // bytes
-	shared       bool
+	writeMode    string
 	mfsymlinks   bool
 	ids          *sidMap
 	propertiesMu sync.Mutex
@@ -57,6 +63,7 @@ var accountName = regexp.MustCompile(`^[a-z0-9]{3,24}$`)
 var shareName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$`)
 
 func init() {
+	config.BindPFlag(compName+".write-mode", config.AddStringFlag("azfiles-write-mode", exclusive, "Azure Files writer policy: exclusive, shared-range, or lease-per-write."))
 	config.BindPFlag(compName+".mfsymlinks", config.AddBoolFlag("azfiles-mfsymlinks", false, "Recognize and create CIFS Minshall+French symbolic links on an Azure Files share."))
 	internal.AddComponent(compName, func() internal.Component {
 		b := &backend{}
@@ -70,7 +77,7 @@ func (b *backend) Priority() internal.ComponentPriority {
 }
 
 func (b *backend) GenConfig() string {
-	return "\nazfiles:\n  account-name: <storage-account>\n  share: <file-share>\n  write-mode: exclusive\n  mfsymlinks: false\n  # Optional: configure both uid-map and gid-map for a share with managed ACLs.\n"
+	return "\nazfiles:\n  account-name: <storage-account>\n  share: <file-share>\n  write-mode: exclusive # exclusive, shared-range, or lease-per-write\n  mfsymlinks: false\n  # Optional: configure both uid-map and gid-map for a share with managed ACLs.\n"
 }
 
 func (b *backend) Configure(_ bool) error {
@@ -82,12 +89,12 @@ func (b *backend) Configure(_ bool) error {
 		return errors.New("azfiles: expected a valid account-name and share")
 	}
 	switch o.WriteMode {
-	case "", "exclusive":
-		b.shared = false
-	case "shared-range":
-		b.shared = true
+	case "":
+		b.writeMode = exclusive
+	case exclusive, sharedRange, leasePerWrite:
+		b.writeMode = o.WriteMode
 	default:
-		return errors.New("azfiles: write-mode must be exclusive or shared-range")
+		return errors.New("azfiles: write-mode must be exclusive, shared-range, or lease-per-write")
 	}
 	ids, err := newSIDMap(o.Users, o.Groups)
 	if err != nil {
@@ -134,7 +141,7 @@ func (b *backend) Configure(_ bool) error {
 		}
 	}
 	b.quota = uint64(val(props.Quota)) << 30
-	log.Crit("AzFiles::Configure : account %s, share %s, shared-range %t, mapped permissions %t, mfsymlinks %t", o.Account, o.Share, b.shared, b.ids != nil, b.mfsymlinks)
+	log.Crit("AzFiles::Configure : account %s, share %s, write-mode %s, mapped permissions %t, mfsymlinks %t", o.Account, o.Share, b.writeMode, b.ids != nil, b.mfsymlinks)
 	return nil
 }
 

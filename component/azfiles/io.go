@@ -103,10 +103,10 @@ func (b *backend) open(name string, flags int, l *lease.FileClient, expectedID s
 		}
 	}()
 	writable := flags&syscall.O_ACCMODE != syscall.O_RDONLY
-	if b.shared && flags&syscall.O_APPEND != 0 {
+	if b.writeMode != exclusive && flags&syscall.O_APPEND != 0 {
 		return nil, syscall.EOPNOTSUPP
 	}
-	if writable && !b.shared && s.lease == nil {
+	if writable && b.writeMode == exclusive && s.lease == nil {
 		s.lease, err = b.acquire(s.client)
 		if err != nil {
 			return nil, err
@@ -130,7 +130,7 @@ func (b *backend) open(name string, flags int, l *lease.FileClient, expectedID s
 			return nil, err
 		}
 	}
-	if (b.shared || !writable) && s.lease != nil {
+	if (b.writeMode != exclusive || !writable) && s.lease != nil {
 		err = b.release(s.lease)
 		s.lease = nil
 		if err != nil {
@@ -196,7 +196,7 @@ func (b *backend) create(o internal.CreateFileOptions, marker []byte) (h *handle
 	if !validName(o.Name) {
 		return nil, syscall.EINVAL
 	}
-	if b.shared && o.Flags&syscall.O_APPEND != 0 {
+	if b.writeMode != exclusive && o.Flags&syscall.O_APPEND != 0 {
 		return nil, syscall.EOPNOTSUPP
 	}
 	ctx := context.Background()
@@ -388,20 +388,15 @@ func (b *backend) WriteFile(o *internal.WriteFileOptions) (int, error) {
 		return 0, nil
 	}
 	offset := o.Offset
-	size, err := s.size(s.lease)
-	if err != nil {
-		return 0, err
+	maxOffset := file.MaxFileSize - int64(len(o.Data))
+	if s.flags&syscall.O_APPEND == 0 {
+		if offset < 0 {
+			return 0, syscall.EINVAL
+		}
+		if offset > maxOffset {
+			return 0, syscall.EFBIG
+		}
 	}
-	if s.flags&syscall.O_APPEND != 0 {
-		offset = size
-	}
-	if offset < 0 {
-		return 0, syscall.EINVAL
-	}
-	if offset > file.MaxFileSize-int64(len(o.Data)) {
-		return 0, syscall.EFBIG
-	}
-	end := offset + int64(len(o.Data))
 	n := 0
 	write := func(l *lease.FileClient) error {
 		for n < len(o.Data) {
@@ -414,17 +409,29 @@ func (b *backend) WriteFile(o *internal.WriteFileOptions) (int, error) {
 		}
 		return nil
 	}
-	if end <= size {
-		err = write(s.lease)
-		return n, err
+	if b.writeMode == sharedRange {
+		size, err := s.size(nil)
+		if err != nil {
+			return 0, err
+		}
+		if offset+int64(len(o.Data)) <= size {
+			err = write(nil)
+			return n, err
+		}
 	}
 	err = b.withWriter(s, func(l *lease.FileClient) error {
-		// In shared-range mode, someone may have grown the file while we
-		// acquired the lease. Never shrink it back to a stale size.
+		// Check identity and size under the same lease used by resize and every range.
 		current, e := s.size(l)
 		if e != nil {
 			return e
 		}
+		if s.flags&syscall.O_APPEND != 0 {
+			offset = current
+			if offset > maxOffset {
+				return syscall.EFBIG
+			}
+		}
+		end := offset + int64(len(o.Data))
 		if end > current {
 			if e = resize(s.client, end, l); e != nil {
 				return e

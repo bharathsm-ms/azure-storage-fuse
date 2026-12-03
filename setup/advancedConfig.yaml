@@ -145,7 +145,7 @@ azfiles:
   account-name: <public Azure storage account name>
   share: <existing SMB-enabled file share name>
   mfsymlinks: true|false <interpret and create CIFS Minshall+French symlink files; default false>
-  write-mode: exclusive|shared-range <exclusive leases the file until final close (default); shared-range permits concurrent writes to pre-sized disjoint ranges without append>
+  write-mode: exclusive|shared-range|lease-per-write <exclusive leases the file until final close (default); shared-range permits concurrent writes to pre-sized disjoint ranges; lease-per-write leases and checks the open file ID on every write. Only exclusive supports append>
   # Optional: specify both maps to enable kernel-enforced, ACL-backed Unix attributes.
   # The share root must already have a compatible protected ACL; see README.md.
   # uid-map: {"1000": "S-1-5-21-111-222-333-1001"}

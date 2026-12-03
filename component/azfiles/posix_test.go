@@ -64,7 +64,7 @@ func (s *filesSuite) TestPunchClampsAtEOFUnderLease() {
 			s.Zero(r.ContentLength)
 			w.WriteHeader(http.StatusCreated)
 		}, func(w http.ResponseWriter, r *http.Request) { s.Equal("release", r.Header.Get("x-ms-lease-action")) })
-	b.shared = true
+	b.writeMode = sharedRange
 	h, err := b.OpenFile(internal.OpenFileOptions{Name: "data", Flags: syscall.O_RDWR})
 	s.Require().NoError(err)
 	s.NoError(b.PunchHole(h, 771, 10000))

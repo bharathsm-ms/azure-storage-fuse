@@ -178,6 +178,10 @@ func (b *backend) setProperties(name string, h *handlemap.Handle, mtime *time.Ti
 
 // Borrow only for lease-conditioned requests; the opener retains ownership.
 func (b *backend) localLease(path string) (l *lease.FileClient) {
+	if b.writeMode == leasePerWrite {
+		// In this mode leases belong to individual operations, never to an open handle.
+		return nil
+	}
 	b.leases.Range(func(k, url any) bool {
 		if url == path {
 			l = k.(*lease.FileClient)
