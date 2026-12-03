@@ -43,7 +43,10 @@ func (b *backend) GetAttr(o internal.GetAttrOptions) (*internal.ObjAttr, error) 
 			if err != nil {
 				return nil, err
 			}
-			a.Owner, a.Mode = owner, mode
+			a.Owner = owner
+			if !a.IsSymlink() {
+				a.Mode = mode
+			}
 			a.Flags.Clear(internal.PropFlagModeDefault)
 		}
 		return a, nil
@@ -54,7 +57,15 @@ func (b *backend) GetAttr(o internal.GetAttrOptions) (*internal.ObjAttr, error) 
 		}
 		p, err := b.file(o.Name).GetProperties(ctx, nil)
 		if err == nil {
-			return withOwner(attr(o.Name, strings.Contains(val(p.FileAttributes), "Directory"), val(p.ContentLength), p.FileLastWriteTime, p.FileCreationTime, p.FileChangeTime), p.FilePermissionKey)
+			a := attr(o.Name, strings.Contains(val(p.FileAttributes), "Directory"), val(p.ContentLength), p.FileLastWriteTime, p.FileCreationTime, p.FileChangeTime)
+			key := p.FilePermissionKey
+			if b.mfsymlinks && !a.IsDir() && a.Size == mfSize {
+				a, key, _, err = b.loadMF(o.Name)
+				if err != nil {
+					return nil, err
+				}
+			}
+			return withOwner(a, key)
 		}
 		if !fileerror.HasCode(err, fileerror.ResourceTypeMismatch, fileerror.ResourceNotFound) {
 			return nil, serviceError(err)
@@ -94,7 +105,14 @@ func (b *backend) StreamDir(o internal.StreamDirOptions) ([]*internal.ObjAttr, s
 		if prop == nil {
 			prop = &directory.FileProperty{}
 		}
-		list = append(list, attr(path.Join(name, *n), dir, val(prop.ContentLength), prop.LastWriteTime, prop.CreationTime, prop.ChangeTime))
+		a := attr(path.Join(name, *n), dir, val(prop.ContentLength), prop.LastWriteTime, prop.CreationTime, prop.ChangeTime)
+		if b.mfsymlinks && !dir && a.Size == mfSize {
+			a, _, _, err = b.loadMF(a.Path)
+			if err != nil {
+				return err
+			}
+		}
+		list = append(list, a)
 		return nil
 	}
 	for _, d := range p.Segment.Directories {

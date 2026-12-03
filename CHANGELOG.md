@@ -2,11 +2,12 @@
 This release includes all changes of [2.5.7-preview.1](https://github.com/Azure/azure-storage-fuse/releases/tag/blobfuse2-2.5.7-preview.1), listed below.
 
 **Features**
+- SMB FileREST mounts can opt into `azfiles.mfsymlinks` to read and create symbolic links compatible with Linux CIFS `-o mfsymlinks`. Other clients see ordinary files.
 - SMB FileREST mounts can set modification times on files and directories and return subsecond timestamps. Optional explicit UID/GID-to-SID maps enable protected ACLs at creation and a fail-closed subset of `chmod` and `chown`.
 - Add an experimental `azfiles` backend for mounting an SMB-enabled Azure Files share over HTTPS. Writable opens default to exclusive whole-file leases. A separate shared-range mode supports disjoint writes to pre-sized files; distributed byte-range locks require native SMB.
 
 **Breaking Changes**
-- Rebuild custom `.so` components against the matching source, Go toolchain and build settings: create, rename, attribute and ownership types have changed. Components implementing the interface directly must add `SetMtime`; components embedding `BaseComponent` inherit its forwarding method.
+- Rebuild custom `.so` components against the matching source, Go toolchain and build settings: file, directory and link creation, rename, attribute and ownership types have changed. Components implementing the interface directly must add `SetMtime`; components embedding `BaseComponent` inherit its forwarding method.
 
 **Bug Fixes**
 - FUSE3 directory listings now return `.` and `..` before the first child, including when a directory is empty or the listing is rewound.

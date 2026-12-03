@@ -42,6 +42,10 @@ To repeat the [multi-writer check](test/scripts/test_azfiles_writers.py), mount 
 
 **Timestamps.** Use `touch -m` on an existing file or directory to set its modification time over FileREST. The service stores 100-nanosecond increments. For `utimensat()`/`futimens()`, specify `UTIME_OMIT` for access time: the SMB FileREST API cannot set `atime`. A combined request fails with `EOPNOTSUPP` without changing `mtime`; reported `atime` is still derived from `mtime`. Do not reuse the path of a still-open file: Linux may send even an fd-based operation without a file handle.
 
+**Symbolic links.** Set `azfiles.mfsymlinks: true` (or mount with `--azfiles-mfsymlinks`) to create and follow links shared with Linux CIFS mounts using `-o mfsymlinks`. These are not native SMB links: clients without the option see a **1,067-byte regular file**. Targets can be relative, absolute or dangling, up to 1,024 **bytes**. Relative paths resolve from the link's directory; absolute paths resolve from the accessing process's root, not the share root. Enable this only on shares whose writers you trust: a writer can create a valid marker pointing outside the mount. Looking up or listing a 1,067-byte file costs an extra FileREST read to verify its contents. Hard links are not supported.
+
+On native CIFS, use `lstat` rather than the type hint from `readdir` to identify a link. With the SID maps below, FileFuse creates the backing file as `0644` for the caller's mapped owner and group, while `lstat` reports the link itself as `0777`. Without maps, the share's inherited ACL controls who can rewrite a marker.
+
 **Optional Unix permissions on SMB.** Without SID maps, the mount continues to report mount-wide permissions: a create mode of `0600` alone is not a privacy boundary. On a dedicated, administratively managed share you can supply both maps under `azfiles` (replace the example SIDs with real domain identities):
 
 ```yaml

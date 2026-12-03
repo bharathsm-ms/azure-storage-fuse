@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"strings"
+	"syscall"
 
 	"github.com/Azure/azure-storage-fuse/v2/common"
 	"github.com/Azure/azure-storage-fuse/v2/common/config"
@@ -46,11 +47,38 @@ type Libfuse struct {
 	directIO                bool
 	fileREST                bool
 	mappedPermissions       bool
+	mfsymlinks              bool
 	umask                   uint32
 	disableKernelCache      bool
 	maxBackground           uint32 // libfuse max_background: max pending background requests
 	kernelListCacheTtlInSec uint32
 	kernelListCacheTracker  *kernelListCacheTracker
+}
+
+func (lf *Libfuse) readLink(name string, maxLen int64) (string, syscall.Errno) {
+	opts := internal.ReadLinkOptions{Name: name}
+	// FileREST reads the size, ACL and target together from its bounded marker.
+	if !lf.mfsymlinks {
+		attr, err := lf.NextComponent().GetAttr(internal.GetAttrOptions{Name: name})
+		if err != nil {
+			return "", lf.operationErrno(err, syscall.ENOENT)
+		}
+		if attr == nil {
+			return "", syscall.EIO
+		}
+		if attr.Size > maxLen {
+			return "", syscall.ENAMETOOLONG
+		}
+		opts.Size = attr.Size
+	}
+	target, err := lf.NextComponent().ReadLink(opts)
+	if err != nil {
+		return "", lf.operationErrno(err, syscall.ENOENT)
+	}
+	if int64(len(target)) > maxLen {
+		return "", syscall.ENAMETOOLONG
+	}
+	return target, 0
 }
 
 // Structure defining your config parameters
@@ -129,6 +157,9 @@ func (lf *Libfuse) Start(ctx context.Context) error {
 
 	lf.fileREST = lf.NextComponent() != nil && lf.NextComponent().Name() == "azfiles"
 	if lf.fileREST {
+		if p, ok := lf.NextComponent().(interface{ MFSymlinks() bool }); ok {
+			lf.mfsymlinks = p.MFSymlinks()
+		}
 		if p, ok := lf.NextComponent().(interface{ MappedPermissions() bool }); ok {
 			lf.mappedPermissions = p.MappedPermissions()
 		}

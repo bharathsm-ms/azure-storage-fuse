@@ -135,7 +135,11 @@ func (b *backend) OpenFile(o internal.OpenFileOptions) (*handlemap.Handle, error
 	return b.open(o.Name, o.Flags, nil)
 }
 
-func (b *backend) CreateFile(o internal.CreateFileOptions) (h *handlemap.Handle, err error) {
+func (b *backend) CreateFile(o internal.CreateFileOptions) (*handlemap.Handle, error) {
+	return b.create(o, nil)
+}
+
+func (b *backend) create(o internal.CreateFileOptions, marker []byte) (h *handlemap.Handle, err error) {
 	if !validName(o.Name) {
 		return nil, syscall.EINVAL
 	}
@@ -174,14 +178,19 @@ func (b *backend) CreateFile(o internal.CreateFileOptions) (h *handlemap.Handle,
 		}
 	}()
 	f := tmp.NewFileClient("new")
-	if _, err = f.Create(ctx, 0, fileOpts); err != nil {
+	if _, err = f.Create(ctx, int64(len(marker)), fileOpts); err != nil {
 		return nil, serviceError(err)
 	}
 	l, err := b.acquire(f)
 	if err != nil {
-		return nil, err
+		_, cleanup := f.Delete(ctx, nil)
+		return nil, errors.Join(err, serviceError(cleanup))
 	}
 	dstLease, err := lease.NewFileClient(b.file(o.Name), &lease.FileClientOptions{LeaseID: l.LeaseID()})
+	if err == nil && marker != nil {
+		_, err = f.UploadRange(ctx, 0, streaming.NopCloser(bytes.NewReader(marker)), &file.UploadRangeOptions{LeaseAccessConditions: conditions(l)})
+	}
+	renameAttempted := err == nil
 	if err == nil {
 		rename := &file.RenameOptions{SourceLeaseAccessConditions: &file.SourceLeaseAccessConditions{SourceLeaseID: l.LeaseID()}}
 		if fileOpts != nil {
@@ -190,7 +199,7 @@ func (b *backend) CreateFile(o internal.CreateFileOptions) (h *handlemap.Handle,
 		_, err = f.Rename(ctx, o.Name, rename)
 	}
 	if err != nil {
-		if dstLease != nil && ambiguous(err) {
+		if renameAttempted && ambiguous(err) {
 			// Rename may already have published the file. Only release our
 			// own lease at the destination; never delete the destination.
 			b.leases.Store(dstLease, b.file(o.Name).URL())
@@ -205,6 +214,9 @@ func (b *backend) CreateFile(o internal.CreateFileOptions) (h *handlemap.Handle,
 	}
 	b.leases.Store(dstLease, b.file(o.Name).URL())
 	b.leases.Delete(l)
+	if marker != nil {
+		return nil, b.release(dstLease)
+	}
 	return b.open(o.Name, o.Flags, dstLease)
 }
 

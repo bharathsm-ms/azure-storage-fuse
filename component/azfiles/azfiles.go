@@ -29,11 +29,12 @@ import (
 const compName = "azfiles"
 
 type options struct {
-	Account   string            `config:"account-name" yaml:"account-name"`
-	Share     string            `config:"share" yaml:"share"`
-	WriteMode string            `config:"write-mode" yaml:"write-mode"`
-	Users     map[string]string `config:"uid-map" yaml:"uid-map,omitempty"`
-	Groups    map[string]string `config:"gid-map" yaml:"gid-map,omitempty"`
+	Account    string            `config:"account-name" yaml:"account-name"`
+	Share      string            `config:"share" yaml:"share"`
+	WriteMode  string            `config:"write-mode" yaml:"write-mode"`
+	MFSymlinks bool              `config:"mfsymlinks" yaml:"mfsymlinks,omitempty"`
+	Users      map[string]string `config:"uid-map" yaml:"uid-map,omitempty"`
+	Groups     map[string]string `config:"gid-map" yaml:"gid-map,omitempty"`
 }
 
 type backend struct {
@@ -42,6 +43,7 @@ type backend struct {
 	share        *share.Client
 	quota        uint64 // bytes
 	shared       bool
+	mfsymlinks   bool
 	ids          *sidMap
 	propertiesMu sync.Mutex
 	openMu       sync.Mutex
@@ -53,6 +55,7 @@ var accountName = regexp.MustCompile(`^[a-z0-9]{3,24}$`)
 var shareName = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$`)
 
 func init() {
+	config.BindPFlag(compName+".mfsymlinks", config.AddBoolFlag("azfiles-mfsymlinks", false, "Recognize and create CIFS Minshall+French symbolic links on an Azure Files share."))
 	internal.AddComponent(compName, func() internal.Component {
 		b := &backend{}
 		b.SetName(compName)
@@ -65,7 +68,7 @@ func (b *backend) Priority() internal.ComponentPriority {
 }
 
 func (b *backend) GenConfig() string {
-	return "\nazfiles:\n  account-name: <storage-account>\n  share: <file-share>\n  write-mode: exclusive\n  # Optional: configure both uid-map and gid-map for a share with managed ACLs.\n"
+	return "\nazfiles:\n  account-name: <storage-account>\n  share: <file-share>\n  write-mode: exclusive\n  mfsymlinks: false\n  # Optional: configure both uid-map and gid-map for a share with managed ACLs.\n"
 }
 
 func (b *backend) Configure(_ bool) error {
@@ -89,6 +92,12 @@ func (b *backend) Configure(_ bool) error {
 		return fmt.Errorf("azfiles: %w", err)
 	}
 	b.ids = ids
+	b.mfsymlinks = o.MFSymlinks
+	if b.mfsymlinks {
+		if _, err := mfChecksum(nil); err != nil {
+			return fmt.Errorf("azfiles: mfsymlinks requires MD5: %w", err)
+		}
+	}
 	key := os.Getenv("AZURE_STORAGE_KEY")
 	if key == "" {
 		return errors.New("azfiles: AZURE_STORAGE_KEY is required")
@@ -120,7 +129,7 @@ func (b *backend) Configure(_ bool) error {
 		}
 	}
 	b.quota = uint64(val(props.Quota)) << 30
-	log.Crit("AzFiles::Configure : account %s, share %s, shared-range %t, mapped permissions %t", o.Account, o.Share, b.shared, b.ids != nil)
+	log.Crit("AzFiles::Configure : account %s, share %s, shared-range %t, mapped permissions %t, mfsymlinks %t", o.Account, o.Share, b.shared, b.ids != nil, b.mfsymlinks)
 	return nil
 }
 
@@ -183,9 +192,8 @@ func (b *backend) file(name string) *file.Client {
 	return b.dir(path.Dir(name)).NewFileClient(path.Base(name))
 }
 
-func (b *backend) MappedPermissions() bool                           { return b.ids != nil }
-func (b *backend) CreateLink(internal.CreateLinkOptions) error       { return syscall.EOPNOTSUPP }
-func (b *backend) ReadLink(internal.ReadLinkOptions) (string, error) { return "", syscall.EOPNOTSUPP }
+func (b *backend) MappedPermissions() bool { return b.ids != nil }
+func (b *backend) MFSymlinks() bool        { return b.mfsymlinks }
 func (b *backend) StatFs() (*syscall.Statfs_t, bool, error) {
 	p, err := b.share.GetStatistics(context.Background(), nil)
 	if err != nil {

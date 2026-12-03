@@ -121,7 +121,7 @@ func (lf *Libfuse) initFuse() error {
 		log.Trace("Libfuse::initFuse : Registering fuse callbacks")
 		C.populate_callbacks(&operations)
 		if lf.fileREST {
-			C.filerest_callbacks(&operations)
+			C.filerest_callbacks(&operations, C.bool(lf.mfsymlinks))
 		}
 	}
 
@@ -1168,10 +1168,11 @@ func libfuse_symlink(target *C.char, link *C.char) C.int {
 		return -C.EINVAL
 	}
 
-	err := fuseFS.NextComponent().CreateLink(internal.CreateLinkOptions{Name: name, Target: targetPath})
+	_, owner := creationIdentity(0)
+	err := fuseFS.NextComponent().CreateLink(internal.CreateLinkOptions{Name: name, Target: targetPath, Owner: owner})
 	if err != nil {
 		log.Err("Libfuse::libfuse_symlink : error linking file %s -> %s [%s]", name, targetPath, err.Error())
-		return -C.EIO
+		return -C.int(fuseFS.operationErrno(err))
 	}
 
 	libfuseStatsCollector.PushEvents(createLink, name, map[string]any{trgt: targetPath})
@@ -1197,32 +1198,10 @@ func libfuse_readlink(path *C.char, buf *C.char, size C.size_t) C.int {
 		return -C.EINVAL
 	}
 
-	attr, err := fuseFS.NextComponent().GetAttr(internal.GetAttrOptions{Name: name})
-	if err != nil {
-		log.Err("Libfuse::libfuse_readlink : error getting attributes of link file %s [%s]", name, err.Error())
-		return -C.int(fuseFS.operationErrno(err, syscall.ENOENT))
-	}
-	if attr == nil {
-		log.Err("Libfuse::libfuse_readlink : no attributes returned for link file %s", name)
-		return -C.EIO
-	}
-
-	maxLen := min(int64(size-1), common.MaxSymlinkTargetLen)
-	if attr.Size > maxLen {
-		log.Err("Libfuse::libfuse_readlink : link target of %s is %d bytes, max allowed is %d", name, attr.Size, maxLen)
-		return -C.ENAMETOOLONG
-	}
-
-	targetPath, err := fuseFS.NextComponent().ReadLink(internal.ReadLinkOptions{Name: name, Size: attr.Size})
-	if err != nil {
-		log.Err("Libfuse::libfuse_readlink : error reading link file %s [%s]", name, err.Error())
-		return -C.int(fuseFS.operationErrno(err, syscall.ENOENT))
-	}
-
-	// Do not trust the next component to have honoured Size.
-	if int64(len(targetPath)) > maxLen {
-		log.Err("Libfuse::libfuse_readlink : link target of %s is %d bytes, max allowed is %d", name, len(targetPath), maxLen)
-		return -C.ENAMETOOLONG
+	targetPath, errno := fuseFS.readLink(name, min(int64(size-1), common.MaxSymlinkTargetLen))
+	if errno != 0 {
+		log.Err("Libfuse::libfuse_readlink : error reading link %s [%s]", name, errno)
+		return -C.int(errno)
 	}
 
 	data := unsafe.Slice((*byte)(unsafe.Pointer(buf)), size)

@@ -114,7 +114,7 @@ static int filerest_flock(const char *path, fuse_file_info_t *fi, int op)
     return -EOPNOTSUPP;
 }
 
-static void filerest_callbacks(fuse_operations_t *opt)
+static void filerest_callbacks(fuse_operations_t *opt, bool mfsymlinks)
 {
 #ifdef __FUSE2__
     opt->ftruncate = (int (*)(const char *, off_t, fuse_file_info_t *))libfuse2_ftruncate;
@@ -122,8 +122,10 @@ static void filerest_callbacks(fuse_operations_t *opt)
 #endif
     opt->lock = filerest_lock;
     opt->flock = filerest_flock;
-    opt->symlink = NULL;
-    opt->readlink = NULL;
+    if (!mfsymlinks) {
+        opt->symlink = NULL;
+        opt->readlink = NULL;
+    }
 }
 
 // Main method to start fuse loop which will fork and send us callbacks
